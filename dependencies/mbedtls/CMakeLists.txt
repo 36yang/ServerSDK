@@ -450,9 +450,12 @@ if(ENABLE_PROGRAMS)
     add_subdirectory(programs)
 endif()
 
-ADD_CUSTOM_TARGET(${MBEDTLS_TARGET_PREFIX}apidoc
-    COMMAND doxygen mbedtls.doxyfile
-    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/doxygen)
+option(MBEDTLS_BUILD_APIDOC "Build the apidoc target" ON)
+if(MBEDTLS_BUILD_APIDOC)
+    ADD_CUSTOM_TARGET(${MBEDTLS_TARGET_PREFIX}apidoc
+        COMMAND doxygen mbedtls.doxyfile
+        WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/doxygen)
+endif()
 
 if(ENABLE_TESTING)
     enable_testing()

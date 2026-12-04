@@ -34,6 +34,7 @@ Testing
 
 # Microsoft CMake extension for Visual Studio Code generates a build directory by default
 /build/
+/install/
 
 
 /dependencies/mbedtls/framework
