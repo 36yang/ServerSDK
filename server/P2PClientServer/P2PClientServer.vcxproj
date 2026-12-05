@@ -140,17 +140,42 @@
   </ItemDefinitionGroup>
   <ItemDefinitionGroup>
     <ClCompile>
-      <AdditionalIncludeDirectories>$(ProjectDir)..\..\install\$(Configuration)\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>$(ProjectDir)..\..\install\$(Configuration)\include;$(ProjectDir)..\..\dependencies;$(ProjectDir)..\..\dependencies\imgui;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions>
       <PreprocessorDefinitions>WIN32_LEAN_AND_MEAN;_WIN32_WINNT=0x0A00;_CRT_DECLARE_NONSTDC_NAMES=0;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <LanguageStandard Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">stdcpp17</LanguageStandard>
+      <LanguageStandard Condition="'$(Configuration)|$(Platform)'=='Release|x64'">stdcpp17</LanguageStandard>
     </ClCompile>
     <Link>
       <AdditionalLibraryDirectories>$(ProjectDir)..\..\install\$(Configuration)\lib;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
-      <AdditionalDependencies>libuv.lib;ws2_32.lib;user32.lib;advapi32.lib;iphlpapi.lib;userenv.lib;dbghelp.lib;ole32.lib;shell32.lib;psapi.lib;synchronization.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>libuv.lib;d3d9.lib;opengl32.lib;ws2_32.lib;user32.lib;advapi32.lib;iphlpapi.lib;userenv.lib;dbghelp.lib;ole32.lib;shell32.lib;psapi.lib;synchronization.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
+    <ClCompile Include="..\..\dependencies\imgui\backends\imgui_impl_dx9.cpp" />
+    <ClCompile Include="..\..\dependencies\imgui\backends\imgui_impl_win32.cpp" />
+    <ClCompile Include="..\..\dependencies\imgui\imgui.cpp" />
+    <ClCompile Include="..\..\dependencies\imgui\imgui_demo.cpp" />
+    <ClCompile Include="..\..\dependencies\imgui\imgui_draw.cpp" />
+    <ClCompile Include="..\..\dependencies\imgui\imgui_tables.cpp" />
+    <ClCompile Include="..\..\dependencies\imgui\imgui_widgets.cpp" />
     <ClCompile Include="main.cpp" />
+    <ClCompile Include="src\GdiFontLoader.cpp" />
+    <ClCompile Include="src\TextureManager.cpp" />
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="..\..\dependencies\imgui\backends\imgui_impl_dx9.h" />
+    <ClInclude Include="..\..\dependencies\imgui\backends\imgui_impl_win32.h" />
+    <ClInclude Include="..\..\dependencies\imgui\imconfig.h" />
+    <ClInclude Include="..\..\dependencies\imgui\imgui.h" />
+    <ClInclude Include="..\..\dependencies\imgui\imgui_internal.h" />
+    <ClInclude Include="..\..\dependencies\imgui\imstb_rectpack.h" />
+    <ClInclude Include="..\..\dependencies\imgui\imstb_textedit.h" />
+    <ClInclude Include="..\..\dependencies\imgui\imstb_truetype.h" />
+    <ClInclude Include="src\EventManager.h" />
+    <ClInclude Include="src\GdiFontLoader.h" />
+    <ClInclude Include="src\TaskManager.h" />
+    <ClInclude Include="src\TextureManager.h" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">
