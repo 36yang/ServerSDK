@@ -276,20 +276,29 @@ static void ImGui_Gdi_FontSrcDestroy(ImFontAtlas* atlas, ImFontConfig* src)
 }
 
 // ----------------------------------------------------------------------------
-// FontSrcContainsGlyph
+// FontSrcGetGlyphIndexFromCodepoint / FontSrcContainsGlyph
 // ----------------------------------------------------------------------------
-static bool ImGui_Gdi_FontSrcContainsGlyph(ImFontAtlas* atlas, ImFontConfig* src, int codepoint)
+static int ImGui_Gdi_FontSrcGetGlyphIndexFromCodepoint(ImFontAtlas* atlas, ImFontConfig* src, ImWchar codepoint)
 {
     IM_UNUSED(atlas);
     GdiFontSrcData* sd = (GdiFontSrcData*)src->FontLoaderData;
     if (sd == NULL || sd->RefHdc == NULL)
-        return true; // 无法判断时乐观返回 true，实际由 LoadGlyph 兜底
+        return 0;
 
     WCHAR ch = (WCHAR)codepoint;
     WORD glyphIndex = 0;
     if (GetGlyphIndicesW(sd->RefHdc, &ch, 1, &glyphIndex, GGI_MARK_NONEXISTING_GLYPHS) == GDI_ERROR)
-        return true;
-    return glyphIndex != 0xFFFF;
+        return 0;
+    if (glyphIndex == 0xFFFF)
+        return 0;
+    return (int)glyphIndex;
+}
+
+static bool ImGui_Gdi_FontSrcContainsGlyph(ImFontAtlas* atlas, ImFontConfig* src, int glyph_index)
+{
+    IM_UNUSED(atlas);
+    IM_UNUSED(src);
+    return glyph_index > 0 && glyph_index != 0xFFFF;
 }
 
 // ----------------------------------------------------------------------------
@@ -361,7 +370,7 @@ static void ImGui_Gdi_FontBakedDestroy(ImFontAtlas* atlas, ImFontConfig* src, Im
 // ----------------------------------------------------------------------------
 // FontBakedLoadGlyph
 // ----------------------------------------------------------------------------
-static bool ImGui_Gdi_FontBakedLoadGlyph(ImFontAtlas* atlas, ImFontConfig* src, ImFontBaked* baked, void* loader_data_for_baked_src, int codepoint, ImFontGlyph* out_glyph, float* out_advance_x)
+static bool ImGui_Gdi_FontBakedLoadGlyph(ImFontAtlas* atlas, ImFontConfig* src, ImFontBaked* baked, void* loader_data_for_baked_src, int glyph_index, ImFontGlyph* out_glyph, float* out_advance_x)
 {
     IM_UNUSED(src);
     GdiFontBakedSrcData* bd = (GdiFontBakedSrcData*)loader_data_for_baked_src;
@@ -371,8 +380,11 @@ static bool ImGui_Gdi_FontBakedLoadGlyph(ImFontAtlas* atlas, ImFontConfig* src, 
     GLYPHMETRICS gm;
     memset(&gm, 0, sizeof(gm));
 
+    // 新字体接口传入的是 glyph index，必须带 GGO_GLYPH_INDEX 让 GDI 按字形索引取图。
+    const UINT ggoFlags = GGO_GRAY8_BITMAP | GGO_GLYPH_INDEX;
+
     // 第一次调用（缓冲为 NULL）拿到所需字节数与度量信息
-    DWORD bufSize = GetGlyphOutlineW(bd->Hdc, (UINT)codepoint, GGO_GRAY8_BITMAP, &gm, 0, NULL, &g_matIdentity);
+    DWORD bufSize = GetGlyphOutlineW(bd->Hdc, (UINT)glyph_index, ggoFlags, &gm, 0, NULL, &g_matIdentity);
     if (bufSize == GDI_ERROR)
         return false; // 该字体源不含此字形
 
@@ -388,7 +400,6 @@ static bool ImGui_Gdi_FontBakedLoadGlyph(ImFontAtlas* atlas, ImFontConfig* src, 
         return true;
     }
 
-    out_glyph->Codepoint = codepoint;
     out_glyph->AdvanceX = (float)gm.gmCellIncX * invDensity;
     out_glyph->X0 = (float)gm.gmptGlyphOrigin.x * invDensity;
     out_glyph->Y0 = baked->Ascent - (float)gm.gmptGlyphOrigin.y * invDensity;
@@ -416,7 +427,7 @@ static bool ImGui_Gdi_FontBakedLoadGlyph(ImFontAtlas* atlas, ImFontConfig* src, 
     unsigned char* buf = builder->TempBuffer.Data;
     if (buf == NULL)
         return false;
-    if (GetGlyphOutlineW(bd->Hdc, (UINT)codepoint, GGO_GRAY8_BITMAP, &gm, bufSize, buf, &g_matIdentity) == GDI_ERROR)
+    if (GetGlyphOutlineW(bd->Hdc, (UINT)glyph_index, ggoFlags, &gm, bufSize, buf, &g_matIdentity) == GDI_ERROR)
         return false;
 
     // GDI 返回 0..64（65 级灰度），就地放大到 0..255；行间保持 DWORD 对齐，
@@ -451,6 +462,7 @@ const ImFontLoader* ImGui_GetGdiFontLoader(void)
         loader.LoaderShutdown = ImGui_Gdi_LoaderShutdown;
         loader.FontSrcInit = ImGui_Gdi_FontSrcInit;
         loader.FontSrcDestroy = ImGui_Gdi_FontSrcDestroy;
+        loader.FontSrcGetGlyphIndexFromCodepoint = ImGui_Gdi_FontSrcGetGlyphIndexFromCodepoint;
         loader.FontSrcContainsGlyph = ImGui_Gdi_FontSrcContainsGlyph;
         loader.FontBakedInit = ImGui_Gdi_FontBakedInit;
         loader.FontBakedDestroy = ImGui_Gdi_FontBakedDestroy;

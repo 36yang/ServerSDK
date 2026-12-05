@@ -13,11 +13,11 @@
 #include <d3d9.h>
 #include <tchar.h>
 
-#ifndef WIN32_LEAN_AND_MEAN   //ÔÚ<windows.h>Ö®Ç°¶¨ÒåÅÅ³ı²»³£ÓÃÍ·ÎÄ¼şµÄ°üº¬£¬¼Ó¿ì±àÒëËÙ¶È
+#ifndef WIN32_LEAN_AND_MEAN   //åœ¨<windows.h>ä¹‹å‰å®šä¹‰æ’é™¤ä¸å¸¸ç”¨å¤´æ–‡ä»¶çš„åŒ…å«ï¼ŒåŠ å¿«ç¼–è¯‘é€Ÿåº¦
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
-#include <combaseapi.h>  //COM×é¼şÓÃWIC¼ÓÔØpng jpgµÈÍ¼Æ¬½âÂë
+#include <combaseapi.h>  //COMç»„ä»¶ç”¨WICåŠ è½½png jpgç­‰å›¾ç‰‡è§£ç 
 
 #include "src/TextureManager.h"
 #include "src/TaskManager.h"
@@ -42,16 +42,16 @@ LRESULT WINAPI WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
 
 
-// ·µ»Ø exe ËùÔÚÄ¿Â¼£¬Ä©Î²×Ô´ø·´Ğ±¸Ü L"c:\\game\\bin\\"
+// è¿”å› exe æ‰€åœ¨ç›®å½•ï¼Œæœ«å°¾è‡ªå¸¦åæ–œæ  L"c:\\game\\bin\\"
 std::wstring GetAppDirectoryW()
 {
     WCHAR szPath[MAX_PATH] = { 0 };
-    // »ñÈ¡exeÍêÕûÂ·¾¶
+    // è·å–exeå®Œæ•´è·¯å¾„
     if (GetModuleFileNameW(NULL, szPath, MAX_PATH) == 0)
     {
         return L"";
     }
-    // ÕÒµ½×îºóÒ»¸ö
+    // æ‰¾åˆ°æœ€åä¸€ä¸ª
     WCHAR* pLastSlash = wcsrchr(szPath, L'\\');
     if (pLastSlash != nullptr)
     {
@@ -61,7 +61,7 @@ std::wstring GetAppDirectoryW()
     return std::wstring(szPath);
 }
 
-// ×ªÎªUTF8×Ö·û´®£¬·½±ãÆ´½Ó¸øluaL_dofile£¨LuaJITÄ¬ÈÏ½ÓÊÕutf8 char*£©
+// è½¬ä¸ºUTF8å­—ç¬¦ä¸²ï¼Œæ–¹ä¾¿æ‹¼æ¥ç»™luaL_dofileï¼ˆLuaJITé»˜è®¤æ¥æ”¶utf8 char*ï¼‰
 std::string WStringToUtf8(const std::wstring& wstr)
 {
     if (wstr.empty()) return "";
@@ -70,7 +70,7 @@ std::string WStringToUtf8(const std::wstring& wstr)
     WideCharToMultiByte(CP_UTF8, 0, &wstr[0], (int)wstr.size(), &strTo[0], size_needed, NULL, NULL);
     return strTo;
 }
-// Utf8 -> Wstring ×ª»»
+// Utf8 -> Wstring è½¬æ¢
 std::wstring Utf8ToWstr(const char* utf8Str)
 {
     if (!utf8Str || *utf8Str == '\0') return L"";
@@ -81,8 +81,8 @@ std::wstring Utf8ToWstr(const char* utf8Str)
 }
 
 
-// Ã¶¾ÙÏµÍ³×ÖÌå×¢²á±íÏî»ñÈ¡ËùÓĞ×ÖÌåºÍÂ·¾¶£ºHKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts
-// Êä³ö£º×ÖÌåÏÔÊ¾Ãû£¬¶ÔÓ¦µÄ×ÖÌåÎÄ¼şÈ«Â·¾¶
+// æšä¸¾ç³»ç»Ÿå­—ä½“æ³¨å†Œè¡¨é¡¹è·å–æ‰€æœ‰å­—ä½“å’Œè·¯å¾„ï¼šHKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts
+// è¾“å‡ºï¼šå­—ä½“æ˜¾ç¤ºåï¼Œå¯¹åº”çš„å­—ä½“æ–‡ä»¶å…¨è·¯å¾„
 void EnumSystemFonts()
 {
     HKEY hKey;
@@ -102,7 +102,7 @@ void EnumSystemFonts()
     DWORD valueCount = 0;
     DWORD maxValueNameLen = 0;
     DWORD maxDataLen = 0;
-    // ²éÑ¯¸ÃkeyÏÂµÄÖµÊıÁ¿¡¢Ãû³Æ×î´ó³¤¶È¡¢Êı¾İ×î´ó³¤¶È
+    // æŸ¥è¯¢è¯¥keyä¸‹çš„å€¼æ•°é‡ã€åç§°æœ€å¤§é•¿åº¦ã€æ•°æ®æœ€å¤§é•¿åº¦
     status = RegQueryInfoKeyW(
         hKey,
         nullptr, nullptr, nullptr,
@@ -119,7 +119,7 @@ void EnumSystemFonts()
         return;
     }
 
-    // ¶à·ÖÅäÒ»µã»º³åÇø
+    // å¤šåˆ†é…ä¸€ç‚¹ç¼“å†²åŒº
     LPWSTR valNameBuf = new WCHAR[maxValueNameLen + 1];
     LPWSTR valDataBuf = new WCHAR[maxDataLen + 1];
 
@@ -134,7 +134,7 @@ void EnumSystemFonts()
             valNameBuf,
             &valNameSize,
             nullptr,
-            nullptr, // ÀàĞÍ£º´ó¶àÊÇREG_SZ×Ö·û´®
+            nullptr, // ç±»å‹ï¼šå¤§å¤šæ˜¯REG_SZå­—ç¬¦ä¸²
             (LPBYTE)valDataBuf,
             &dataSize
         );
@@ -146,14 +146,14 @@ void EnumSystemFonts()
         std::wstring fontDisplayName(valNameBuf);
         std::wstring fontFile(valDataBuf);
 
-        // ºÜ¶à×ÖÌåÂ·¾¶²»´ø¾ø¶ÔÂ·¾¶£¨Èç simsun.ttc£©£¬´ú±íÔÚ System32\Fonts
+        // å¾ˆå¤šå­—ä½“è·¯å¾„ä¸å¸¦ç»å¯¹è·¯å¾„ï¼ˆå¦‚ simsun.ttcï¼‰ï¼Œä»£è¡¨åœ¨ System32\Fonts
         if (fontFile.find(L':') == std::wstring::npos)
         {
             fontFile = L"C:\\Windows\\System32\\Fonts\\" + fontFile;
         }
 
-        printf("[×ÖÌåÃû³Æ] %s\n", fontDisplayName.c_str());
-        printf("[×ÖÌåÎÄ¼ş] %s\n", fontFile.c_str());
+        printf("[å­—ä½“åç§°] %s\n", fontDisplayName.c_str());
+        printf("[å­—ä½“æ–‡ä»¶] %s\n", fontFile.c_str());
 
     }
 
@@ -179,9 +179,9 @@ std::string GetAppDirectoryA()
 // Main code
 int main(int, char**)
 {
-    //Sleep(10000); //µ÷ÊÔ¸½¼Ó½ø³ÌÓÃ
+    //Sleep(10000); //è°ƒè¯•é™„åŠ è¿›ç¨‹ç”¨
 
-    HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED); ////COM×é¼ş³õÊ¼»¯ÓÃWIC¼ÓÔØpng jpgµÈÍ¼Æ¬½âÂë
+    HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED); ////COMç»„ä»¶åˆå§‹åŒ–ç”¨WICåŠ è½½png jpgç­‰å›¾ç‰‡è§£ç 
     if (!SUCCEEDED(hr)) {
         printf("CoInitialize failed\n");
     }
@@ -208,6 +208,9 @@ int main(int, char**)
         ::UnregisterClassW(wc.lpszClassName, wc.hInstance);
         return 1;
     }
+
+    // çº¹ç†ç®¡ç†å™¨éœ€è¦ D3D9 è®¾å¤‡æ‰èƒ½åˆ›å»ºçº¹ç†
+    JXEngine::TexturetManager::getInstance()->setD3DDevice(g_pd3dDevice);
 
     // Show the window
     ::ShowWindow(hwnd, SW_SHOWDEFAULT);
@@ -267,26 +270,25 @@ int main(int, char**)
     //IM_ASSERT(font != nullptr);
 
 
-    // Ê¹ÓÃ Windows ×Ô´ø GDI£¨GetGlyphOutline£©äÖÈ¾×ÖÌå£¬Ìæ´úÄ¬ÈÏµÄ stb_truetype¡£
-    // ÅäºÏ imgui 1.92+ µÄĞÂ×ÖÌåÏµÍ³£¬ÌìÈ»Ö§³Ö£º
-    //   1) ¶àÍ¼¼¯£ºÍ¼¼¯ÎÆÀíĞ´ÂúºóºËĞÄ»á×Ô¶¯ĞÂ½¨ÎÆÀí£¨ImTextureData£©¡£
-    //   2) °´Ğè¼ÓÔØ£º²»Ô¤¼ÓÔØ glyph_ranges£¬ÖĞÎÄ×Ö·ûÔÚÊ×´ÎäÖÈ¾Ê±²Å¹âÕ¤»¯²¢´ò°ü½øÍ¼¼¯¡£
+    // ä½¿ç”¨ Windows è‡ªå¸¦ GDIï¼ˆGetGlyphOutlineï¼‰æ¸²æŸ“å­—ä½“ï¼Œæ›¿ä»£é»˜è®¤çš„ stb_truetypeã€‚
+    // é…åˆ imgui 1.92+ çš„æ–°å­—ä½“ç³»ç»Ÿï¼Œå¤©ç„¶æ”¯æŒï¼š
+    //   1) å¤šå›¾é›†ï¼šå›¾é›†çº¹ç†å†™æ»¡åæ ¸å¿ƒä¼šè‡ªåŠ¨æ–°å»ºçº¹ç†ï¼ˆImTextureDataï¼‰ã€‚
+    //   2) æŒ‰éœ€åŠ è½½ï¼šä¸é¢„åŠ è½½ glyph_rangesï¼Œä¸­æ–‡å­—ç¬¦åœ¨é¦–æ¬¡æ¸²æŸ“æ—¶æ‰å…‰æ …åŒ–å¹¶æ‰“åŒ…è¿›å›¾é›†ã€‚
     {
         io.Fonts->SetFontLoader(ImGui_GetGdiFontLoader());
 
 
-        EnumSystemFonts(); //Ã¶¾ÙÏµÍ³ËùÓĞ×ÖÌå
+        EnumSystemFonts(); //æšä¸¾ç³»ç»Ÿæ‰€æœ‰å­—ä½“
         ImFont* chineseFont = nullptr;
-        // ¼ÓÔØÒ»¸öÖĞÎÄ×ÖÌå£¨²»´« glyph_ranges£¬×ß°´Ğè¼ÓÔØ£©¡£ 
+        // åŠ è½½ä¸€ä¸ªä¸­æ–‡å­—ä½“ï¼ˆä¸ä¼  glyph_rangesï¼Œèµ°æŒ‰éœ€åŠ è½½ï¼‰ã€‚ 
         //ImFont* chineseFont = io.Fonts->AddFontFromFileTTF("c:\\Windows\\Fonts\\msyh.ttc", 15.0f);
         if (chineseFont == nullptr)
             chineseFont = io.Fonts->AddFontFromFileTTF("c:\\Windows\\Fonts\\simhei.ttf", 15.0f);
         if (chineseFont == nullptr)
             chineseFont = io.Fonts->AddFontFromFileTTF("c:\\Windows\\Fonts\\simsun.ttc", 15.0f);
         if (chineseFont == nullptr)
-            io.Fonts->AddFontDefaultVector(); // ¶µµ×£ºÊ¹ÓÃÇ¶Èë×ÖÌå
+            io.Fonts->AddFontDefaultVector(); // å…œåº•ï¼šä½¿ç”¨åµŒå…¥å­—ä½“
     }
-
 
 
 
@@ -376,6 +378,27 @@ int main(int, char**)
                 show_another_window = false;
             ImGui::End();
         }
+
+        {
+            ImGui::Begin("Test Window");
+
+            ImGui::Text(u8"æµ‹è¯•ä¸­æ–‡æ˜¾ç¤º");
+
+          
+            JXEngine::TextureInfo* texInfo = JXEngine::TexturetManager::getInstance()->loadTexture("test.png");
+            if (texInfo)
+                ImGui::Image((ImTextureID)texInfo->texId, ImVec2((float)texInfo->texW, (float)texInfo->texH));
+
+
+
+            ImGui::End();
+
+
+        }
+
+
+
+
 
         // Rendering
         ImGui::EndFrame();

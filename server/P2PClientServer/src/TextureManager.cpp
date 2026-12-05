@@ -13,6 +13,8 @@
 //#include "imgui/backends/imgui_impl_opengl3_loader.h"
 #include <iostream>
 #include <filesystem>
+#include <cstring>
+#include <vector>
 namespace fs = std::filesystem;
 
 #ifdef HAS_LUA
@@ -22,6 +24,7 @@ namespace fs = std::filesystem;
 #include <combaseapi.h>  //COM组件用WIC加载png jpg等图片解码
 #include <wincodec.h>  //win系统图片解码
 #include <wrl.h>	//win系统图片解码
+#include <d3d9.h>	//DirectX9 纹理创建
 
 #pragma comment(lib, "windowscodecs.lib") //图片解码
 using namespace Microsoft::WRL;
@@ -273,7 +276,7 @@ namespace JXEngine
 		hr = converter->CopyPixels(nullptr, stride, bufSize, outRgbaPixels.data());
 		if (FAILED(hr)) return false;
 
-		// BGRA -> RGBA 通道互换
+		// BGRA -> RGBA 通道互换（OpenGL 直接使用；DX9 分支再换回 BGRA）
 		uint8_t* p = outRgbaPixels.data();
 		for (UINT i = 0; i < bufSize; i += 4)
 		{
@@ -329,10 +332,65 @@ namespace JXEngine
 		return texInfo;
 #else
 
+		std::unordered_map<std::string, TextureInfo*>::iterator itrRes = mTextures.find(texFileName);
+		if (itrRes != mTextures.end())
+			return itrRes->second;	//已经存在同名
 
-#endif // 
-		
-		return  nullptr;
+		if (mD3DDevice == nullptr)
+			return nullptr;
+
+		std::string texFilePath;
+		if (!mTextureDir.empty())
+			texFilePath = mTextureDir + texFileName;
+		else
+			texFilePath = texFileName;
+
+		int texW = 0; int texH = 0;
+		std::vector<uint8_t> rgbaData;
+
+		if (!WicLoadImage(texFilePath.c_str(), &texW, &texH, rgbaData))
+			return nullptr;
+
+		// DX9 本身不支持解码 png/jpg，这里先用 WIC 解码成 RGBA，
+		// 再换成 D3DFMT_A8R8G8B8 需要的 B,G,R,A 内存字节序后上传显存。
+		for (size_t i = 0; i < rgbaData.size(); i += 4)
+		{
+			uint8_t r = rgbaData[i + 0];
+			rgbaData[i + 0] = rgbaData[i + 2];
+			rgbaData[i + 2] = r;
+		}
+
+		LPDIRECT3DTEXTURE9 tex = nullptr;
+		HRESULT hr = mD3DDevice->CreateTexture((UINT)texW, (UINT)texH, 1, 0,
+			D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &tex, nullptr);
+		if (FAILED(hr) || tex == nullptr)
+			return nullptr;
+
+		D3DLOCKED_RECT locked = {};
+		hr = tex->LockRect(0, &locked, nullptr, 0);
+		if (FAILED(hr))
+		{
+			tex->Release();
+			return nullptr;
+		}
+
+		const size_t rowBytes = (size_t)texW * 4;
+		for (int y = 0; y < texH; ++y)
+		{
+			memcpy((uint8_t*)locked.pBits + (size_t)y * locked.Pitch,
+				rgbaData.data() + (size_t)y * rowBytes, rowBytes);
+		}
+		tex->UnlockRect(0);
+
+		TextureInfo* texInfo = new TextureInfo();
+		mTextures.insert(std::make_pair(texFileName, texInfo));
+		texInfo->texName = texFileName;
+		texInfo->texId = reinterpret_cast<uint64_t>(tex);
+		texInfo->texW = texW;
+		texInfo->texH = texH;
+		return texInfo;
+
+#endif // GLAPI
 	}
 
 
@@ -352,6 +410,11 @@ namespace JXEngine
 	void TexturetManager::setTexutreGroup(const std::string& path)
 	{
 		mTextureDir = path;
+	}
+
+	void TexturetManager::setD3DDevice(IDirect3DDevice9* device)
+	{
+		mD3DDevice = device;
 	}
 
 	TextureInfo* TexturetManager::getTexutre(const char* texName)
@@ -497,7 +560,13 @@ namespace JXEngine
 			glDeleteTextures(1, &tex);
 		texId = 0;
 #else
-
+		if (texId != 0)
+		{
+			LPDIRECT3DTEXTURE9 tex = reinterpret_cast<LPDIRECT3DTEXTURE9>((uintptr_t)texId);
+			if (tex != nullptr)
+				tex->Release();
+			texId = 0;
+		}
 #endif // GLAPI
 
 

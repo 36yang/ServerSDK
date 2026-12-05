@@ -12,6 +12,8 @@
 #include <unordered_map>
 #include <cstdint>
 
+struct IDirect3DDevice9;
+
 namespace JXEngine
 {
 	
@@ -76,6 +78,9 @@ namespace JXEngine
 		
 		const std::string& getTextureGroup();
 		void setTexutreGroup(const std::string& path);
+
+		// DirectX9 渲染设备，创建纹理前必须先设置
+		void setD3DDevice(IDirect3DDevice9* device);
 		
 		TextureInfo* getTexutre(const char* texName);
 		void releaseTexture(TextureInfo* pTex);
@@ -91,6 +96,7 @@ namespace JXEngine
 
 		std::string mTextureDir;
 		std::unordered_map<std::string, TextureInfo*> mTextures;
+		IDirect3DDevice9* mD3DDevice{ nullptr };
 
 
 	};
