@@ -48,6 +48,9 @@
     <ClCompile Include="src\TextureManager.cpp">
       <Filter>源文件</Filter>
     </ClCompile>
+    <ClCompile Include="src\NetAppManager.cpp">
+      <Filter>源文件</Filter>
+    </ClCompile>
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="..\..\dependencies\imgui\imconfig.h">
@@ -84,6 +87,9 @@
       <Filter>源文件</Filter>
     </ClInclude>
     <ClInclude Include="src\TextureManager.h">
+      <Filter>源文件</Filter>
+    </ClInclude>
+    <ClInclude Include="src\NetAppManager.h">
       <Filter>源文件</Filter>
     </ClInclude>
   </ItemGroup>

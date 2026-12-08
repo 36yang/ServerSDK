@@ -161,6 +161,7 @@
     <ClCompile Include="..\..\dependencies\imgui\imgui_widgets.cpp" />
     <ClCompile Include="main.cpp" />
     <ClCompile Include="src\GdiFontLoader.cpp" />
+    <ClCompile Include="src\NetAppManager.cpp" />
     <ClCompile Include="src\TextureManager.cpp" />
   </ItemGroup>
   <ItemGroup>
@@ -174,6 +175,7 @@
     <ClInclude Include="..\..\dependencies\imgui\imstb_truetype.h" />
     <ClInclude Include="src\EventManager.h" />
     <ClInclude Include="src\GdiFontLoader.h" />
+    <ClInclude Include="src\NetAppManager.h" />
     <ClInclude Include="src\TaskManager.h" />
     <ClInclude Include="src\TextureManager.h" />
   </ItemGroup>

@@ -19,10 +19,12 @@
 #include <windows.h>
 #include <combaseapi.h>  //COM组件用WIC加载png jpg等图片解码
 
+#include "src/NetAppManager.h"
 #include "src/TextureManager.h"
 #include "src/TaskManager.h"
 #include "src/EventManager.h"
 #include "src/GdiFontLoader.h"
+
 
 
 // Data
@@ -290,6 +292,7 @@ int main(int, char**)
             io.Fonts->AddFontDefaultVector(); // 兜底：使用嵌入字体
     }
 
+    JXNet::NetAppManager::getInstance()->start(222, 333);
 
 
     // Our state
