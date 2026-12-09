@@ -33,6 +33,7 @@ cmake_install.cmake
 *.tlog
 *.log
 *.lastbuildstate
+*.obj.dt.*
 *.vcxproj.user
 
 
