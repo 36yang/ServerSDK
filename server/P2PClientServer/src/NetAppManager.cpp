@@ -78,15 +78,17 @@ namespace JXNet
             std::fprintf(stderr, "[client] on_tcp_send_done() failed: %s\n", uv_strerror(status));
         }
         delete cmd;
+        delete req;
     }
 
     void on_udp_send_done(uv_udp_send_t* req, int status)
     {
         MainThreadCommand* cmd = static_cast<MainThreadCommand*>(req->data);
         if (status < 0) {
-            std::fprintf(stderr, "[client] on_tcp_send_done() failed: %s\n", uv_strerror(status));
+            std::fprintf(stderr, "[client] on_udp_send_done() failed: %s\n", uv_strerror(status));
         }
         delete cmd;
+        delete req;
     }
 
     //udp接受到数据回调addr表示对端地址
@@ -151,7 +153,7 @@ namespace JXNet
         //用于p2p通信的socket绑定到本地
         uv_udp_bind(&m_udp_p2pSocket, reinterpret_cast<const sockaddr*>(&local_addr), 0);
         //获取刚才绑定的地址，得到系统分配的随机端口，需要将端口给其它用户进行NAT打洞连接
-        uv_tcp_getsockname(&m_tcp_socket, reinterpret_cast<sockaddr*>(&local_addr), &len);
+        uv_udp_getsockname(&m_udp_p2pSocket, reinterpret_cast<sockaddr*>(&local_addr), &len);
         m_p2p_port = local_addr.sin_port;
 
 
@@ -159,12 +161,20 @@ namespace JXNet
         uv_timer_init(loop, &m_timer);
         uv_timer_start(&m_timer, on_timer, 5000, 0);
 
+        uv_async_init(loop, &m_async, on_async_cmd);
+
 
         //会阻塞进入网络事件循环，不占用cpu，内核事件驱动
         uv_run(loop, UV_RUN_DEFAULT);    //UV_RUN_ONCE  UV_RUN_NOWAIT
 
-        uv_loop_close(loop);
-        uv_loop_delete(loop);
+        int res = uv_loop_close(loop);
+        if (res == UV_EBUSY) //没有关闭成功还有未释放的handle
+        {
+            fprintf(stderr, "[net] uv_loop_close failed: %s\n", uv_strerror(res));
+            uv_print_all_handles(loop, stderr);   // Debug 下定位漏关的 handle
+        }
+
+
         m_loop = nullptr;
     }
 
@@ -420,10 +430,10 @@ namespace JXNet
             {
                 if (cmd->dataLen == 0 || cmd->data == nullptr)
                     break;
-                uv_write_t req;
-                req.data = cmd;
+                uv_write_t* req = new uv_write_t();
+                req->data = cmd;
                 uv_buf_t buf = uv_buf_init(cmd->data, cmd->dataLen);
-                int r = uv_write(&req, reinterpret_cast<uv_stream_t*>(&m_tcp_socket), &buf, 1, on_tcp_send_done);
+                int r = uv_write(req, reinterpret_cast<uv_stream_t*>(&m_tcp_socket), &buf, 1, on_tcp_send_done);
                 if (r != 0) {
                     std::fprintf(stderr, "[client] uv_write failed: %s\n", uv_strerror(r));
                     delete cmd;
@@ -434,10 +444,10 @@ namespace JXNet
             {
                 if (cmd->dataLen == 0 || cmd->data == nullptr)
                     break;
-                uv_udp_send_t req;
-                req.data = cmd;
+                uv_udp_send_t* req = new uv_udp_send_t();
+                req->data = cmd;
                 uv_buf_t buf = uv_buf_init(cmd->data, cmd->dataLen);
-                int r = uv_udp_send(&req, &m_udp_socket, &buf, 1, reinterpret_cast<const sockaddr*>(&m_server_addr), on_udp_send_done);
+                int r = uv_udp_send(req, &m_udp_socket, &buf, 1, reinterpret_cast<const sockaddr*>(&m_server_addr), on_udp_send_done);
                 if (r != 0) {
                     std::fprintf(stderr, "[client] CMD_UDP_SEND failed: %s\n", uv_strerror(r));
                     delete cmd;
@@ -448,10 +458,10 @@ namespace JXNet
             {
                 if (cmd->dataLen == 0 || cmd->data == nullptr)
                     break;
-                uv_udp_send_t req;
-                req.data = cmd;
+                uv_udp_send_t* req = new uv_udp_send_t();
+                req->data = cmd;
                 uv_buf_t buf = uv_buf_init(cmd->data, cmd->dataLen);
-                int r = uv_udp_send(&req, &m_udp_p2pSocket, &buf, 1, reinterpret_cast<const sockaddr*>(&m_server_addr), on_udp_send_done);
+                int r = uv_udp_send(req, &m_udp_p2pSocket, &buf, 1, reinterpret_cast<const sockaddr*>(&m_server_addr), on_udp_send_done);
                 if (r != 0) {
                     std::fprintf(stderr, "[client] CMD_UDP_SEND failed: %s\n", uv_strerror(r));
                     delete cmd;
@@ -474,7 +484,7 @@ namespace JXNet
     void NetAppManager::do_udp_connect()
     {
 
-        uv_udp_send_t req;
+        uv_udp_send_t* req = new uv_udp_send_t();
       
         int dataLen = 4;
         char* data = new char[dataLen];
@@ -484,7 +494,7 @@ namespace JXNet
         data[3] = '\0';
 
         uv_buf_t buf = uv_buf_init(data, dataLen);
-        int r = uv_udp_send(&req, &m_udp_socket, &buf, 1, reinterpret_cast<const sockaddr*>(&m_server_addr), on_udp_send_done);
+        int r = uv_udp_send(req, &m_udp_socket, &buf, 1, reinterpret_cast<const sockaddr*>(&m_server_addr), on_udp_send_done);
         if (r != 0) {
             std::fprintf(stderr, "[client] do_udp_connect() failed: %s\n", uv_strerror(r));
             delete[] data;
