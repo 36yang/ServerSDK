@@ -15,6 +15,8 @@
 #include <mutex>
 #include <vector>
 
+#include "readerwriterqueue/readerwriterqueue.h"
+
 
 namespace JXNet
 {
@@ -81,14 +83,38 @@ namespace JXNet
 	
 	};
 
+	
+
 	class NetPackage
 	{
+	public:
+		NetPackage(char* poolPtr, unsigned int len);
+		NetPackage(MessageId id, char* poolPtr, unsigned int len);
+		~NetPackage();
 		MessageId msgId;
-		unsigned short dataLen;
-		unsigned int pkgId;  //包的唯一递增Id，防止重放攻击
-		char* data;
+		unsigned short dataLen = 0;
+		unsigned int pkgId = 0;  //包的唯一递增Id，防止重放攻击
+		unsigned int sendTick = 0; //包发送的时候服务器端的tick， 超时丢弃处理
+		//只读数据块地址，不能手动释放
+		const char* pDataStart = nullptr;
+	
+	private:
+		//原始共享内存池队列里面的地址，用完后归还，不能释放，网络线程结束时统一释放
+		char* pPoolPtr;
+		unsigned int totalLen;
 
+		friend class ShareDataMem;
+	};
 
+	class ShareDataMem
+	{
+	public:
+		ShareDataMem();
+		ShareDataMem(NetPackage& pkg);
+		~ShareDataMem();
+
+		char* memPtr = nullptr;
+		unsigned int dataLen = 0;
 	};
 
 
@@ -112,8 +138,8 @@ namespace JXNet
 
 		void send_text(const std::string& text);
 
-
-
+		//在将数据包分配到主线程处理
+		void handle_net_package(NetPackage& package);
 
 
 
@@ -123,6 +149,9 @@ namespace JXNet
 		void _on_stdin_read(uv_stream_t* /*stream*/, ssize_t nread, const uv_buf_t* buf);
 
 		void _on_read(uv_stream_t* /*stream*/, ssize_t nread, const uv_buf_t* buf);
+		//udp接受到数据回调addr表示对端地址
+		void _on_udp_recv_cb(uv_udp_t* handle, ssize_t nread, const uv_buf_t* buf, const struct sockaddr* addr, unsigned flags);
+
 
 		void _on_timer(uv_timer_t* /*handle*/);
 
@@ -144,6 +173,9 @@ namespace JXNet
 		//主线程投递到网络线程的命令队列
 		std::vector<MainThreadCommand*> mCommandVec;
 		std::mutex mCommadMutex;
+
+		//无锁队列，网络线程产生的数据包，在主线程解析处理
+		moodycamel::ReaderWriterQueue<NetPackage> mNetPackageQueue;
 
 
 		//不可在主线程访问，只能在Net线程访问

@@ -17,12 +17,41 @@
 namespace JXNet
 {
 	NetAppManager* NetAppManager::mInstance = nullptr;
+    //共享内存池队列，主线程启动网络线程前会先初始化60个，后续支持动态增加
+    moodycamel::ReaderWriterQueue<ShareDataMem> gShareMemQueue;
 
 
     void alloc_buffer(uv_handle_t* /*handle*/, size_t suggested_size, uv_buf_t* buf) {
-        buf->base = static_cast<char*>(std::malloc(suggested_size));
-        buf->len = static_cast<decltype(buf->len)>(suggested_size);
+        /*buf->base = static_cast<char*>(std::malloc(suggested_size));
+        buf->len = static_cast<decltype(buf->len)>(suggested_size);*/
+
+        ShareDataMem shareData;
+        if (gShareMemQueue.try_dequeue<ShareDataMem>(shareData))
+        {
+            if (shareData.dataLen >= suggested_size)
+            {
+                buf->base = shareData.memPtr;
+                buf->len = shareData.dataLen;
+            }
+            else {
+                free(shareData.memPtr);
+                shareData.memPtr = static_cast<char*>(std::malloc(suggested_size));
+                shareData.dataLen = suggested_size;
+                buf->base = shareData.memPtr;
+                buf->len = shareData.dataLen;
+            }
+        }
+        else
+        {
+            shareData.memPtr = static_cast<char*>(std::malloc(suggested_size));
+            shareData.dataLen = suggested_size;
+            buf->base = shareData.memPtr;
+            buf->len = shareData.dataLen;
+        }
+
     }
+
+
     void on_connect(uv_connect_t* req, int status) {
         NetAppManager::getInstance()->_on_connect(req, status);
     }
@@ -60,8 +89,11 @@ namespace JXNet
         delete cmd;
     }
 
-
-
+    //udp接受到数据回调addr表示对端地址
+    void on_udp_recv_cb(uv_udp_t* handle, ssize_t nread, const uv_buf_t* buf, const struct sockaddr* addr, unsigned flags)
+    {
+        NetAppManager::getInstance()->_on_udp_recv_cb(handle, nread, buf, addr, flags);
+    }
    
 
 	NetAppManager::NetAppManager()
@@ -218,7 +250,12 @@ namespace JXNet
         else if (nread < 0) {
             uv_close(reinterpret_cast<uv_handle_t*>(&m_stdin_tty), nullptr);
         }
+
+        //不再释放从内存池中复用
         std::free(buf->base);
+        //NetPackage package(MessageId::MSG_NONE, buf->base, buf->len);
+        //mNetPackageQueue.enqueue(package);  //通过构造一个数据包在主线程归还内存到内存池
+
     }
 
     void NetAppManager::_on_read(uv_stream_t* /*stream*/, ssize_t nread, const uv_buf_t* buf) {
@@ -233,7 +270,82 @@ namespace JXNet
             std::printf("[client] connection closed\n");
             _close_all();
         }
-        std::free(buf->base);
+        //不再释放从内存池中复用
+        //std::free(buf->base);
+        NetPackage package(MessageId::MSG_NONE, buf->base, buf->len);
+        mNetPackageQueue.enqueue(package);  //通过构造一个数据包在主线程归还内存到内存池
+
+    }
+
+    void NetAppManager::_on_udp_recv_cb(uv_udp_t* handle, ssize_t nread, const uv_buf_t* buf, const sockaddr* addr, unsigned flags)
+    {
+        if (nread < 0) {
+            fprintf(stderr, "recv error: %s\n", uv_strerror(nread));
+            //不再释放从内存池中复用
+            //if(buf->base)
+            //    free(buf->base);
+            NetPackage package(MessageId::MSG_NONE, buf->base, buf->len);
+            mNetPackageQueue.enqueue(package);  //通过构造一个数据包在主线程归还内存到内存池
+            return;
+        }
+        if (nread == 0) {
+            //可以直接释放，不再复用
+            if(buf->base)
+                free(buf->base);
+            return;
+        }
+      
+        if (flags & UV_UDP_PARTIAL) {
+            fprintf(stderr, "truncated udp packet, drop\n");
+            // 看是否是 mmsg chunk 决定要不要释放
+            if (!(flags & UV_UDP_MMSG_CHUNK)) {
+                //不再释放从内存池中复用
+                //free(buf->base);
+                NetPackage package(MessageId::MSG_NONE, buf->base, buf->len);
+                mNetPackageQueue.enqueue(package);  //通过构造一个数据包在主线程归还内存到内存池
+            }
+            return;
+        }
+
+        if (flags & UV_UDP_MMSG_CHUNK) {
+            // 批量收包的单条报文，不要 free buf
+            if (nread > 0 && addr) {
+                // 处理这条报文, 此时buf不能归还内存池，需要进行拷贝
+                char* data = (char*)malloc(nread);
+                memcpy(data, buf->base, nread);
+                NetPackage package(data, nread);
+                mNetPackageQueue.enqueue(package);
+            }
+            return;
+        }
+
+        if (flags & UV_UDP_MMSG_FREE) {
+            // recvmmsg 收尾，释放整块 buffer
+            //free(buf->base);
+            NetPackage package(MessageId::MSG_NONE, buf->base, buf->len);
+            mNetPackageQueue.enqueue(package);  //通过构造一个数据包在主线程归还内存到内存池
+            return;
+        }
+      
+
+        char ip[INET6_ADDRSTRLEN];
+        int port;
+        if (addr->sa_family == AF_INET) {
+            struct sockaddr_in* sin = (struct sockaddr_in*)addr;
+            uv_ip4_name(sin, ip, sizeof(ip));
+            port = ntohs(sin->sin_port);
+        }
+        else {
+            struct sockaddr_in6* sin6 = (struct sockaddr_in6*)addr;
+            uv_ip6_name(sin6, ip, sizeof(ip));
+            port = ntohs(sin6->sin6_port);
+        }
+
+        printf("Recv from %s:%d, len=%zd: %.*s\n", ip, port, nread, (int)nread, buf->base);
+        
+        NetPackage package(buf->base, buf->len);
+        mNetPackageQueue.enqueue(package);
+        //free(buf->base);
     }
 
     void NetAppManager::_on_timer(uv_timer_t* /*handle*/) {
@@ -271,6 +383,25 @@ namespace JXNet
             delete wr;
         }
         
+    }
+
+    void NetAppManager::handle_net_package(NetPackage& package)
+    {
+        if (mNetPackageQueue.try_dequeue(package))
+        {
+            printf("MessageId:%d\n", package.msgId);
+
+
+            //这里做解析处理
+
+            //网络包处理完成之后内存复用
+            ShareDataMem memData(package);
+            gShareMemQueue.enqueue(memData);
+        }
+    
+
+        
+
     }
 
     void NetAppManager::_on_async_cmd(uv_async_t* h)
@@ -358,7 +489,12 @@ namespace JXNet
             std::fprintf(stderr, "[client] do_udp_connect() failed: %s\n", uv_strerror(r));
             delete[] data;
         }
-        
+
+        //开始接收数据
+        r = uv_udp_recv_start(&m_udp_socket, alloc_buffer, on_udp_recv_cb);
+        if (r != 0) {
+            std::fprintf(stderr, "[client] uv_udp_recv_start failed: %s\n", uv_strerror(r));
+        }
     }
 
 
@@ -368,6 +504,12 @@ namespace JXNet
 
     void NetAppManager::_close_all()
     {
+        //tcp socket停止接收数据
+        uv_read_stop(reinterpret_cast<uv_stream_t*>(&m_tcp_socket));
+        //udp socket停止接收数据
+        uv_udp_recv_stop(&m_udp_socket);
+        uv_udp_recv_stop(&m_udp_p2pSocket);
+
         if (stdin_is_tty && !uv_is_closing(reinterpret_cast<uv_handle_t*>(&m_stdin_tty))) {
             uv_close(reinterpret_cast<uv_handle_t*>(&m_stdin_tty), nullptr);
         }
@@ -407,5 +549,70 @@ namespace JXNet
     }
 
 
+    NetPackage::NetPackage(char* poolPtr, unsigned int len) : pPoolPtr(poolPtr)
+        ,totalLen(len)
+    {
+    
+        constexpr size_t header_size = sizeof(MessageId) + sizeof(unsigned int) + sizeof(unsigned int);
+        //合法数据包
+        if (totalLen >= header_size)
+        {
+            msgId = *(MessageId*)poolPtr;
+            poolPtr += sizeof(MessageId);
+            pkgId = *(unsigned int*)poolPtr;
+            poolPtr += sizeof(unsigned int);
+            sendTick = *(unsigned int*)poolPtr;
+            poolPtr += sizeof(unsigned int);
+            pDataStart = poolPtr;
+            dataLen = len - header_size;
+
+        }
+        else //不合法数据包
+        {
+            if (totalLen >= sizeof(MessageId))
+            {
+                msgId = *(MessageId*)poolPtr;
+                poolPtr += sizeof(MessageId);
+                pDataStart = poolPtr;
+                dataLen = len - sizeof(MessageId);
+            }
+            else
+            {
+                msgId = MessageId::MSG_NONE;
+                pDataStart = poolPtr;
+                dataLen = len;
+            }
+        }
+            
+    }
+
+    NetPackage::NetPackage(MessageId id, char* poolPtr, unsigned int len)
+    {
+        msgId = id;
+        pPoolPtr = poolPtr;
+        totalLen = len;
+        pDataStart = poolPtr;
+        dataLen = len;
+    }
+
+    NetPackage::~NetPackage()
+    {
+        //不用释放内存，从内存池释放
+    }
+
+
+    ShareDataMem::ShareDataMem()
+    {
+    }
+
+    ShareDataMem::ShareDataMem(NetPackage& pkg)
+    {
+        memPtr = pkg.pPoolPtr;
+        dataLen = pkg.totalLen;
+    }
+
+    ShareDataMem::~ShareDataMem()
+    {
+    }
 } //namespace JXNet
 
