@@ -154,13 +154,15 @@
   <ItemGroup>
     <ClCompile Include="main.cpp" />
     <ClCompile Include="src\DataManager.cpp" />
-    <ClCompile Include="src\NetAppManager.cpp" />
+    <ClCompile Include="src\ServerNetAppManager.cpp" />
+    <ClCompile Include="src\User.cpp" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="src\DataManager.h" />
     <ClInclude Include="src\EventManager.h" />
-    <ClInclude Include="src\NetAppManager.h" />
+    <ClInclude Include="src\ServerNetAppManager.h" />
     <ClInclude Include="src\TaskManager.h" />
+    <ClInclude Include="src\User.h" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">

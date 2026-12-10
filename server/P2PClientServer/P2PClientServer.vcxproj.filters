@@ -16,6 +16,9 @@
     <Filter Include="源文件\imgui">
       <UniqueIdentifier>{14ede310-8101-4fbe-b730-9afacffbd7e4}</UniqueIdentifier>
     </Filter>
+    <Filter Include="源文件\ui">
+      <UniqueIdentifier>{8d5af92a-fd10-465c-a2bf-fcaa7cffe84a}</UniqueIdentifier>
+    </Filter>
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="main.cpp">
@@ -50,6 +53,9 @@
     </ClCompile>
     <ClCompile Include="src\NetAppManager.cpp">
       <Filter>源文件</Filter>
+    </ClCompile>
+    <ClCompile Include="src\ui\MainWindow.cpp">
+      <Filter>源文件\ui</Filter>
     </ClCompile>
   </ItemGroup>
   <ItemGroup>
@@ -91,6 +97,9 @@
     </ClInclude>
     <ClInclude Include="src\NetAppManager.h">
       <Filter>源文件</Filter>
+    </ClInclude>
+    <ClInclude Include="src\ui\MainWindow.h">
+      <Filter>源文件\ui</Filter>
     </ClInclude>
   </ItemGroup>
 </Project>

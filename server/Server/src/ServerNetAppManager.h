@@ -124,16 +124,16 @@ namespace JXNet
 
 
 
-	class NetAppManager
+	class ServerNetAppManager
 	{
 
 	public:
 		//必须是虚函数，否则子类不能正确析构
-		virtual ~NetAppManager();
-		static NetAppManager* getInstance();
+		virtual ~ServerNetAppManager();
+		static ServerNetAppManager* getInstance();
 
 	
-		void net_thread_loop(NetAppManager* netMgr);
+		void net_thread_loop(ServerNetAppManager* netMgr);
 
 		void update(float dtime);
 
@@ -154,7 +154,7 @@ namespace JXNet
 		void _on_tcp_client_closed(uv_handle_t* handle);
 
 
-		void _on_read(uv_stream_t* /*stream*/, ssize_t nread, const uv_buf_t* buf);
+		void _on_tcp_read(uv_stream_t* /*stream*/, ssize_t nread, const uv_buf_t* buf);
 		//udp接受到数据回调addr表示对端地址
 		void _on_udp_recv_cb(uv_udp_t* handle, ssize_t nread, const uv_buf_t* buf, const struct sockaddr* addr, unsigned flags);
 
@@ -169,9 +169,9 @@ namespace JXNet
 
 
 	private:
-		NetAppManager();
+		ServerNetAppManager();
 		//唯一实例
-		static NetAppManager* mInstance;
+		static ServerNetAppManager* mInstance;
 
 		std::thread* mNetThread = nullptr;
 		//主线程投递到网络线程的命令队列

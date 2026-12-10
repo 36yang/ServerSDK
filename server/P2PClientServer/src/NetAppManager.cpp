@@ -161,11 +161,15 @@ namespace JXNet
         uv_timer_init(loop, &m_timer);
         uv_timer_start(&m_timer, on_timer, 5000, 0);
 
-        uv_async_init(loop, &m_async, on_async_cmd);
-
+    
+        r = uv_async_init(loop, &m_async, on_async_cmd);
+        if (r != 0) {
+            std::fprintf(stderr, "[client] uv_async_init failed: %s\n", uv_strerror(r));
+        }
 
         //会阻塞进入网络事件循环，不占用cpu，内核事件驱动
-        uv_run(loop, UV_RUN_DEFAULT);    //UV_RUN_ONCE  UV_RUN_NOWAIT
+        r = uv_run(loop, UV_RUN_DEFAULT);    //UV_RUN_ONCE  UV_RUN_NOWAIT
+
 
         int res = uv_loop_close(loop);
         if (res == UV_EBUSY) //没有关闭成功还有未释放的handle
@@ -393,6 +397,45 @@ namespace JXNet
             delete wr;
         }
         
+    }
+
+    void NetAppManager::send_tcp_data(const char* data, unsigned int dataLen, bool freeData /*= true*/)
+    {
+        //std::lock_guard<std::mutex> lockguard(mCommadMutex);
+       
+        JXNet::MainThreadCommand* cmd = new JXNet::MainThreadCommand();
+        cmd->data = (char*)data;
+        cmd->dataLen = dataLen;
+        cmd->cmdId = JXNet::MainCommandID::CMD_TCP_SEND;
+        cmd->bFreeData = freeData;
+
+        mCommadMutex.lock();
+        mCommandVec.push_back(cmd);
+        mCommadMutex.unlock();
+    
+        //唤醒网络线程
+        int r = uv_async_send(&m_async);
+        assert(r == 0);
+    }
+
+
+    void NetAppManager::send_udp_data(const char* data, unsigned int dataLen, bool freeData /*= true*/)
+    {
+        //std::lock_guard<std::mutex> lockguard(mCommadMutex);
+
+        JXNet::MainThreadCommand* cmd = new JXNet::MainThreadCommand();
+        cmd->data = (char*)data;
+        cmd->dataLen = dataLen;
+        cmd->cmdId = JXNet::MainCommandID::CMD_UDP_SEND;
+        cmd->bFreeData = freeData;
+
+        mCommadMutex.lock();
+        mCommandVec.push_back(cmd);
+        mCommadMutex.unlock();
+
+        //唤醒网络线程
+       int r = uv_async_send(&m_async);
+        assert(r == 0);
     }
 
     void NetAppManager::handle_net_package(NetPackage& package)

@@ -163,6 +163,7 @@
     <ClCompile Include="src\GdiFontLoader.cpp" />
     <ClCompile Include="src\NetAppManager.cpp" />
     <ClCompile Include="src\TextureManager.cpp" />
+    <ClCompile Include="src\ui\MainWindow.cpp" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="..\..\dependencies\imgui\backends\imgui_impl_dx9.h" />
@@ -178,6 +179,7 @@
     <ClInclude Include="src\NetAppManager.h" />
     <ClInclude Include="src\TaskManager.h" />
     <ClInclude Include="src\TextureManager.h" />
+    <ClInclude Include="src\ui\MainWindow.h" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">

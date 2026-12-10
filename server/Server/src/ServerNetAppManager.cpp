@@ -8,7 +8,7 @@
 //#include <cerrno>
 
 
-#include "NetAppManager.h"
+#include "ServerNetAppManager.h"
 #include "TaskManager.h"
 
 #include <functional>
@@ -16,7 +16,7 @@
 
 namespace JXNet
 {
-	NetAppManager* NetAppManager::mInstance = nullptr;
+	ServerNetAppManager* ServerNetAppManager::mInstance = nullptr;
     //共享内存池队列，主线程启动网络线程前会先初始化60个，后续支持动态增加
     moodycamel::ReaderWriterQueue<ShareDataMem> gShareMemQueue;
 
@@ -53,22 +53,22 @@ namespace JXNet
 
 
     void on_new_tcp_connection(uv_stream_t* server, int status) {
-        NetAppManager::getInstance()->_on_new_tcp_connection(server, status);
+        ServerNetAppManager::getInstance()->_on_new_tcp_connection(server, status);
     }
    
 
     void on_tcp_client_closed(uv_handle_t* handle) {
-        NetAppManager::getInstance()->_on_tcp_client_closed(handle);
+        ServerNetAppManager::getInstance()->_on_tcp_client_closed(handle);
     }
 
 
-    void on_read(uv_stream_t* stream, ssize_t nread, const uv_buf_t* buf) {
-        NetAppManager::getInstance()->_on_read(stream, nread, buf);
+    void on_tcp_read(uv_stream_t* stream, ssize_t nread, const uv_buf_t* buf) {
+        ServerNetAppManager::getInstance()->_on_tcp_read(stream, nread, buf);
     }
 
     // 在网络线程执行主线程发过来的命令
     void on_async_cmd(uv_async_t* h) {
-        NetAppManager::getInstance()->_on_async_cmd(h);
+        ServerNetAppManager::getInstance()->_on_async_cmd(h);
     }
 
     void on_tcp_send_done(uv_write_t* req, int status)
@@ -94,32 +94,32 @@ namespace JXNet
     //udp接受到数据回调addr表示对端地址
     void on_udp_recv_cb(uv_udp_t* handle, ssize_t nread, const uv_buf_t* buf, const struct sockaddr* addr, unsigned flags)
     {
-        NetAppManager::getInstance()->_on_udp_recv_cb(handle, nread, buf, addr, flags);
+        ServerNetAppManager::getInstance()->_on_udp_recv_cb(handle, nread, buf, addr, flags);
     }
    
 
-	NetAppManager::NetAppManager()
+	ServerNetAppManager::ServerNetAppManager()
 	{
 
 	}
 
-	NetAppManager::~NetAppManager()
+	ServerNetAppManager::~ServerNetAppManager()
 	{
 	
 	}
 
 
 
-	NetAppManager* NetAppManager::getInstance()
+	ServerNetAppManager* ServerNetAppManager::getInstance()
 	{
 		if (mInstance == NULL)
 		{
-			mInstance = new NetAppManager();
+			mInstance = new ServerNetAppManager();
 		}
 		return mInstance;
 	}
 
-    void NetAppManager::net_thread_loop(NetAppManager* netMgr)
+    void ServerNetAppManager::net_thread_loop(ServerNetAppManager* netMgr)
     {
         uv_loop_t* loop = uv_default_loop();
         m_loop = loop;
@@ -153,7 +153,7 @@ namespace JXNet
             std::fprintf(stderr, "[UDP] bind 0.0.0.0:5636 failed: %s\n", uv_strerror(r));
             return;
         }
-        r = uv_udp_recv_start(&m_udp_socket, alloc_buffer, on_udp_read);
+        r = uv_udp_recv_start(&m_udp_socket, alloc_buffer, on_udp_recv_cb);
         if (r != 0) {
             std::fprintf(stderr, "[UDP] recv_start failed: %s\n", uv_strerror(r));
             return;
@@ -187,18 +187,18 @@ namespace JXNet
 
 
 
-	void NetAppManager::update(float dtime)
+	void ServerNetAppManager::update(float dtime)
 	{
 		
 		
 	}
 
-	bool NetAppManager::start(int tcpPort, int udpPort)
+	bool ServerNetAppManager::start(int tcpPort, int udpPort)
 	{
 
         if (!mNetThread)
         {
-            mNetThread = new std::thread(std::bind(&NetAppManager::net_thread_loop, this, std::placeholders::_1), this);
+            mNetThread = new std::thread(std::bind(&ServerNetAppManager::net_thread_loop, this, std::placeholders::_1), this);
         }
 
 		
@@ -206,7 +206,7 @@ namespace JXNet
 		return true;
 	}
 
-    void NetAppManager::stop()
+    void ServerNetAppManager::stop()
     {
         uv_async_send(&m_async);
     }
@@ -216,7 +216,7 @@ namespace JXNet
 
     
 
-    void NetAppManager::_on_new_tcp_connection(uv_stream_t* server, int status)
+    void ServerNetAppManager::_on_new_tcp_connection(uv_stream_t* server, int status)
     {
         if (status < 0) {
             std::fprintf(stderr, "[TCP] accept failed: %s\n", uv_strerror(status));
@@ -258,7 +258,7 @@ namespace JXNet
     }
 
 
-    void NetAppManager::_on_tcp_client_closed(uv_handle_t * handle)
+    void ServerNetAppManager::_on_tcp_client_closed(uv_handle_t * handle)
     {
         TcpClient* client = static_cast<TcpClient*>(handle->data);
         std::printf("[TCP] client disconnected\n");
@@ -266,18 +266,23 @@ namespace JXNet
     }
 
 
-    void NetAppManager::_on_read(uv_stream_t* /*stream*/, ssize_t nread, const uv_buf_t* buf) 
+    void ServerNetAppManager::_on_tcp_read(uv_stream_t* stream, ssize_t nread, const uv_buf_t* buf)
     {
+        
         if (nread > 0) {
             std::string payload(buf->base, static_cast<size_t>(nread));
             std::printf("[client] recv: %s\n", payload.c_str());
         }
         else if (nread < 0) {
+            //客户端句柄已经不可读，需要关闭句柄，可能是优雅退出也可能是强制中断
             if (nread != UV_EOF) {
                 std::fprintf(stderr, "[client] read failed: %s\n", uv_strerror(static_cast<int>(nread)));
             }
             std::printf("[client] connection closed\n");
-            _close_all();
+        
+            // 关闭客户端句柄
+            uv_close((uv_handle_t*)stream, on_tcp_client_closed);
+
         }
         //不再释放从内存池中复用
         //std::free(buf->base);
@@ -286,7 +291,7 @@ namespace JXNet
 
     }
 
-    void NetAppManager::_on_udp_recv_cb(uv_udp_t* handle, ssize_t nread, const uv_buf_t* buf, const sockaddr* addr, unsigned flags)
+    void ServerNetAppManager::_on_udp_recv_cb(uv_udp_t* handle, ssize_t nread, const uv_buf_t* buf, const sockaddr* addr, unsigned flags)
     {
         if (nread < 0) {
             fprintf(stderr, "recv error: %s\n", uv_strerror(nread));
@@ -371,7 +376,7 @@ namespace JXNet
         delete wr;
     }
 
-    void NetAppManager::send_text(const std::string& text) 
+    void ServerNetAppManager::send_text(const std::string& text) 
     {
         WriteRequest* wr = new WriteRequest();
         wr->data = text;
@@ -386,7 +391,7 @@ namespace JXNet
         
     }
 
-    void NetAppManager::handle_net_package(NetPackage& package)
+    void ServerNetAppManager::handle_net_package(NetPackage& package)
     {
         if (mNetPackageQueue.try_dequeue(package))
         {
@@ -405,7 +410,7 @@ namespace JXNet
 
     }
 
-    void NetAppManager::_on_async_cmd(uv_async_t* h)
+    void ServerNetAppManager::_on_async_cmd(uv_async_t* h)
     {
      
         std::lock_guard<std::mutex> lk(mCommadMutex);
@@ -452,7 +457,7 @@ namespace JXNet
                 uv_udp_send_t* req = new uv_udp_send_t();
                 req->data = cmd;
                 uv_buf_t buf = uv_buf_init(cmd->data, cmd->dataLen);
-                int r = uv_udp_send(req, &m_udp_p2pSocket, &buf, 1, reinterpret_cast<const sockaddr*>(&m_server_addr), on_udp_send_done);
+                int r = uv_udp_send(req, &m_udp_socket, &buf, 1, reinterpret_cast<const sockaddr*>(&m_server_addr), on_udp_send_done);
                 if (r != 0) {
                     std::fprintf(stderr, "[client] CMD_UDP_SEND failed: %s\n", uv_strerror(r));
                     delete cmd;
@@ -472,7 +477,7 @@ namespace JXNet
        
     }
 
-    void NetAppManager::do_udp_connect()
+    void ServerNetAppManager::do_udp_connect()
     {
 
         uv_udp_send_t* req = new uv_udp_send_t();
@@ -503,20 +508,14 @@ namespace JXNet
 
 
 
-    void NetAppManager::_close_all()
+    void ServerNetAppManager::_close_all()
     {
         //tcp socket停止接收数据
         uv_read_stop(reinterpret_cast<uv_stream_t*>(&m_tcp_socket));
         //udp socket停止接收数据
         uv_udp_recv_stop(&m_udp_socket);
-        uv_udp_recv_stop(&m_udp_p2pSocket);
 
-        if (stdin_is_tty && !uv_is_closing(reinterpret_cast<uv_handle_t*>(&m_stdin_tty))) {
-            uv_close(reinterpret_cast<uv_handle_t*>(&m_stdin_tty), nullptr);
-        }
-        if (!uv_is_closing(reinterpret_cast<uv_handle_t*>(&m_timer))) {
-            uv_close(reinterpret_cast<uv_handle_t*>(&m_timer), nullptr);
-        }
+
         if (!uv_is_closing(reinterpret_cast<uv_handle_t*>(&m_tcp_socket))) {
             uv_close(reinterpret_cast<uv_handle_t*>(&m_tcp_socket), nullptr);
         }
@@ -526,10 +525,7 @@ namespace JXNet
         if (!uv_is_closing(reinterpret_cast<uv_handle_t*>(&m_udp_socket))) {
             uv_close(reinterpret_cast<uv_handle_t*>(&m_udp_socket), nullptr);
         }
-        if (!uv_is_closing(reinterpret_cast<uv_handle_t*>(&m_udp_p2pSocket))) {
-            uv_close(reinterpret_cast<uv_handle_t*>(&m_udp_p2pSocket), nullptr);
-        }
-
+       
         //会让uv_run()返回
         uv_stop(m_loop);
 

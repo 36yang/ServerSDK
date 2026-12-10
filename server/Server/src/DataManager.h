@@ -20,19 +20,6 @@ namespace JXNet
 {
 	
 	
-	//当前通过p2p链接的用户
-	struct P2PUser {
-		int userId = 0;
-		std::string userName;
-		unsigned int sendPackId = 0;
-		int ip = 0;
-		unsigned short port = 0;
-	};
-
-
-	
-
-
 
 
 	class DataManager

@@ -138,6 +138,10 @@ namespace JXNet
 
 		void send_text(const std::string& text);
 
+		void send_tcp_data(const char* data, unsigned int dataLen, bool freeData = true);
+
+		void send_udp_data(const char* data, unsigned int dataLen, bool freeData = true);
+
 		//在将数据包分配到主线程处理
 		void handle_net_package(NetPackage& package);
 

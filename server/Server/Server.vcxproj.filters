@@ -18,18 +18,21 @@
     <ClCompile Include="main.cpp">
       <Filter>源文件</Filter>
     </ClCompile>
-    <ClCompile Include="src\NetAppManager.cpp">
+    <ClCompile Include="src\ServerNetAppManager.cpp">
       <Filter>源文件</Filter>
     </ClCompile>
     <ClCompile Include="src\DataManager.cpp">
       <Filter>头文件</Filter>
+    </ClCompile>
+    <ClCompile Include="src\User.cpp">
+      <Filter>源文件</Filter>
     </ClCompile>
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="src\EventManager.h">
       <Filter>源文件</Filter>
     </ClInclude>
-    <ClInclude Include="src\NetAppManager.h">
+    <ClInclude Include="src\ServerNetAppManager.h">
       <Filter>源文件</Filter>
     </ClInclude>
     <ClInclude Include="src\TaskManager.h">
@@ -37,6 +40,9 @@
     </ClInclude>
     <ClInclude Include="src\DataManager.h">
       <Filter>头文件</Filter>
+    </ClInclude>
+    <ClInclude Include="src\User.h">
+      <Filter>源文件</Filter>
     </ClInclude>
   </ItemGroup>
 </Project>

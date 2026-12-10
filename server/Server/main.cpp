@@ -10,6 +10,8 @@
 #include <string>
 
 #include "sqlite3.h"
+#include "src/ServerNetAppManager.h"
+#include "src/DataManager.h"
 
 namespace {
 
@@ -108,7 +110,7 @@ bool init_database() {
     return true;
 }
 
-void handle_register(uv_stream_t* stream, const std::string& args) {
+void handle_register1(uv_stream_t* stream, const std::string& args) {
     std::string::size_type separator = args.find(' ');
     if (separator == std::string::npos) {
         send_tcp_text(stream, "REGISTER FAIL format: REGISTER <username> <password>\n");
@@ -154,25 +156,25 @@ void handle_register(uv_stream_t* stream, const std::string& args) {
     }
 }
 
-void handle_line(TcpClient* client, const std::string& line) {
+void handle_line1(TcpClient* client, const std::string& line) {
     uv_stream_t* stream = reinterpret_cast<uv_stream_t*>(&client->handle);
     std::printf("[TCP] recv line: %s\n", line.c_str());
 
     if (line.rfind("REGISTER ", 0) == 0) {
-        handle_register(stream, line.substr(9));
+        handle_register1(stream, line.substr(9));
     } else {
         // 非注册指令保持原有回显行为
         send_tcp_text(stream, "[tcp echo] " + line + "\n");
     }
 }
 
-void on_tcp_client_closed(uv_handle_t* handle) {
+void on_tcp_client_closed1(uv_handle_t* handle) {
     TcpClient* client = static_cast<TcpClient*>(handle->data);
     std::printf("[TCP] client disconnected\n");
     delete client;
 }
 
-void on_tcp_read(uv_stream_t* stream, ssize_t nread, const uv_buf_t* buf) {
+void on_tcp_read1(uv_stream_t* stream, ssize_t nread, const uv_buf_t* buf) {
     TcpClient* client = static_cast<TcpClient*>(stream->data);
     if (nread > 0) {
         client->buffer.append(buf->base, static_cast<size_t>(nread));
@@ -180,7 +182,7 @@ void on_tcp_read(uv_stream_t* stream, ssize_t nread, const uv_buf_t* buf) {
         // 防止超长行占满内存
         if (client->buffer.size() > 64 * 1024) {
             std::fprintf(stderr, "[TCP] line too long, closing client\n");
-            uv_close(reinterpret_cast<uv_handle_t*>(stream), on_tcp_client_closed);
+            uv_close(reinterpret_cast<uv_handle_t*>(stream), on_tcp_client_closed1);
             std::free(buf->base);
             return;
         }
@@ -194,19 +196,19 @@ void on_tcp_read(uv_stream_t* stream, ssize_t nread, const uv_buf_t* buf) {
                 line.pop_back();
             }
             if (!line.empty()) {
-                handle_line(client, line);
+                handle_line1(client, line);
             }
         }
     } else if (nread < 0) {
         if (nread != UV_EOF) {
             std::fprintf(stderr, "[TCP] read failed: %s\n", uv_strerror(static_cast<int>(nread)));
         }
-        uv_close(reinterpret_cast<uv_handle_t*>(stream), on_tcp_client_closed);
+        uv_close(reinterpret_cast<uv_handle_t*>(stream), on_tcp_client_closed1);
     }
     std::free(buf->base);
 }
 
-void on_new_tcp_connection(uv_stream_t* server, int status) {
+void on_new_tcp_connection1(uv_stream_t* server, int status) {
     if (status < 0) {
         std::fprintf(stderr, "[TCP] accept failed: %s\n", uv_strerror(status));
         return;
@@ -217,7 +219,7 @@ void on_new_tcp_connection(uv_stream_t* server, int status) {
     client->handle.data = client;
 
     if (uv_accept(server, reinterpret_cast<uv_stream_t*>(&client->handle)) != 0) {
-        uv_close(reinterpret_cast<uv_handle_t*>(&client->handle), on_tcp_client_closed);
+        uv_close(reinterpret_cast<uv_handle_t*>(&client->handle), on_tcp_client_closed1);
         return;
     }
 
@@ -238,14 +240,14 @@ void on_new_tcp_connection(uv_stream_t* server, int status) {
         std::printf("[TCP] client connected: %s:%d\n", ip, port);
     }
 
-    int r = uv_read_start(reinterpret_cast<uv_stream_t*>(&client->handle), alloc_buffer, on_tcp_read);
+    int r = uv_read_start(reinterpret_cast<uv_stream_t*>(&client->handle), alloc_buffer, on_tcp_read1);
     if (r != 0) {
         std::fprintf(stderr, "[TCP] uv_read_start failed: %s\n", uv_strerror(r));
-        uv_close(reinterpret_cast<uv_handle_t*>(&client->handle), on_tcp_client_closed);
+        uv_close(reinterpret_cast<uv_handle_t*>(&client->handle), on_tcp_client_closed1);
     }
 }
 
-void on_udp_send_done(uv_udp_send_t* req, int status) {
+void on_udp_send_done1(uv_udp_send_t* req, int status) {
     std::string* data = static_cast<std::string*>(req->data);
     if (status < 0) {
         std::fprintf(stderr, "[UDP] send failed: %s\n", uv_strerror(status));
@@ -254,7 +256,7 @@ void on_udp_send_done(uv_udp_send_t* req, int status) {
     delete req;
 }
 
-void on_udp_read(uv_udp_t* handle, ssize_t nread, const uv_buf_t* buf,
+void on_udp_read1(uv_udp_t* handle, ssize_t nread, const uv_buf_t* buf,
                  const sockaddr* addr, unsigned int /*flags*/) {
     if (nread > 0 && addr != nullptr) {
         char ip[64] = {0};
@@ -277,7 +279,7 @@ void on_udp_read(uv_udp_t* handle, ssize_t nread, const uv_buf_t* buf,
         uv_udp_send_t* req = new uv_udp_send_t();
         req->data = reply;
         uv_buf_t out = uv_buf_init(&(*reply)[0], static_cast<unsigned int>(reply->size()));
-        int r = uv_udp_send(req, handle, &out, 1, addr, on_udp_send_done);
+        int r = uv_udp_send(req, handle, &out, 1, addr, on_udp_send_done1);
         if (r != 0) {
             std::fprintf(stderr, "[UDP] uv_udp_send failed: %s\n", uv_strerror(r));
             delete reply;
@@ -292,56 +294,74 @@ void on_udp_read(uv_udp_t* handle, ssize_t nread, const uv_buf_t* buf,
 }  // namespace
 
 int main() {
-    uv_loop_t* loop = uv_default_loop();
-    g_loop = loop;
 
-    if (!init_database()) {
-        return 1;
+#if 0
+    {
+        uv_loop_t* loop = uv_default_loop();
+        g_loop = loop;
+
+        if (!init_database()) {
+            return 1;
+        }
+
+        // TCP 服务器：监听 0.0.0.0:3656
+        uv_tcp_t tcp_server;
+        uv_tcp_init(loop, &tcp_server);
+
+        sockaddr_in tcp_addr{};
+        uv_ip4_addr("0.0.0.0", 3656, &tcp_addr);
+        int r = uv_tcp_bind(&tcp_server, reinterpret_cast<const sockaddr*>(&tcp_addr), 0);
+        if (r != 0) {
+            std::fprintf(stderr, "[TCP] bind 0.0.0.0:3656 failed: %s\n", uv_strerror(r));
+            return 1;
+        }
+        r = uv_listen(reinterpret_cast<uv_stream_t*>(&tcp_server), 128, on_new_tcp_connection);
+        if (r != 0) {
+            std::fprintf(stderr, "[TCP] listen failed: %s\n", uv_strerror(r));
+            return 1;
+        }
+        std::printf("[TCP] listening on 0.0.0.0:3656\n");
+
+        // UDP 服务器：监听 0.0.0.0:5636
+        uv_udp_t udp_server;
+        uv_udp_init(loop, &udp_server);
+
+        sockaddr_in udp_addr{};
+        uv_ip4_addr("0.0.0.0", 5636, &udp_addr);
+        r = uv_udp_bind(&udp_server, reinterpret_cast<const sockaddr*>(&udp_addr), 0);
+        if (r != 0) {
+            std::fprintf(stderr, "[UDP] bind 0.0.0.0:5636 failed: %s\n", uv_strerror(r));
+            return 1;
+        }
+        r = uv_udp_recv_start(&udp_server, alloc_buffer, on_udp_read);
+        if (r != 0) {
+            std::fprintf(stderr, "[UDP] recv_start failed: %s\n", uv_strerror(r));
+            return 1;
+        }
+        std::printf("[UDP] listening on 0.0.0.0:5636\n");
+
+        std::printf("Press Ctrl+C to stop.\n");
+        uv_run(loop, UV_RUN_DEFAULT);
+
+        uv_loop_close(loop);
+        if (g_db != nullptr) {
+            sqlite3_close(g_db);
+            g_db = nullptr;
+        }
+    }
+#endif // 0
+    std::string databasePath = database_path();
+    JXNet::DataManager::getInstance()->start(databasePath);
+
+    JXNet::ServerNetAppManager::getInstance()->start(4, 6);
+
+    while (true)
+    {
+        Sleep(1);
+
+
     }
 
-    // TCP 服务器：监听 0.0.0.0:3656
-    uv_tcp_t tcp_server;
-    uv_tcp_init(loop, &tcp_server);
 
-    sockaddr_in tcp_addr{};
-    uv_ip4_addr("0.0.0.0", 3656, &tcp_addr);
-    int r = uv_tcp_bind(&tcp_server, reinterpret_cast<const sockaddr*>(&tcp_addr), 0);
-    if (r != 0) {
-        std::fprintf(stderr, "[TCP] bind 0.0.0.0:3656 failed: %s\n", uv_strerror(r));
-        return 1;
-    }
-    r = uv_listen(reinterpret_cast<uv_stream_t*>(&tcp_server), 128, on_new_tcp_connection);
-    if (r != 0) {
-        std::fprintf(stderr, "[TCP] listen failed: %s\n", uv_strerror(r));
-        return 1;
-    }
-    std::printf("[TCP] listening on 0.0.0.0:3656\n");
-
-    // UDP 服务器：监听 0.0.0.0:5636
-    uv_udp_t udp_server;
-    uv_udp_init(loop, &udp_server);
-
-    sockaddr_in udp_addr{};
-    uv_ip4_addr("0.0.0.0", 5636, &udp_addr);
-    r = uv_udp_bind(&udp_server, reinterpret_cast<const sockaddr*>(&udp_addr), 0);
-    if (r != 0) {
-        std::fprintf(stderr, "[UDP] bind 0.0.0.0:5636 failed: %s\n", uv_strerror(r));
-        return 1;
-    }
-    r = uv_udp_recv_start(&udp_server, alloc_buffer, on_udp_read);
-    if (r != 0) {
-        std::fprintf(stderr, "[UDP] recv_start failed: %s\n", uv_strerror(r));
-        return 1;
-    }
-    std::printf("[UDP] listening on 0.0.0.0:5636\n");
-
-    std::printf("Press Ctrl+C to stop.\n");
-    uv_run(loop, UV_RUN_DEFAULT);
-
-    uv_loop_close(loop);
-    if (g_db != nullptr) {
-        sqlite3_close(g_db);
-        g_db = nullptr;
-    }
     return 0;
 }
