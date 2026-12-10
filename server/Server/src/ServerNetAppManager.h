@@ -27,21 +27,6 @@ namespace JXNet
 		std::string data;
 	};
 
-	//当前通过p2p链接的用户
-	struct P2PUser {
-		int userId = 0;
-		std::string userName;
-		unsigned int sendPackId = 0;
-		int ip = 0;
-		unsigned short port = 0;
-	};
-
-	//p2p客户端，也有可能是服务端，对等连接
-	struct P2PNetClient {
-		uv_udp_t udp_p2pSocket;
-		std::vector<P2PUser> mUserVec;
-	};
-
 
 	// 每个 TCP 客户端的上下文
 	struct TcpClient {
@@ -190,7 +175,6 @@ namespace JXNet
 			sockaddr_in m_server_addr{};
 			uv_async_t m_async;
 
-			std::vector<P2PUser> mUserVec;
 		//}
 
 	
