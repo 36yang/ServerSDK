@@ -11,65 +11,26 @@
 #include <vector>
 #include <assert.h>
 #include <thread>
+#include <mutex>
 
 
 namespace JXNet
 {
+	static const int MemPoolSize = 1024 * 1024 * 8;   //8M每个内存池的大小
+	#define PTR_HEAD_SIZE 8  //8字节指针头 // offset|size|...
 
-	class MemDataObj
-	{
-	public:
-		MemDataObj(char* pMemPtr, unsigned int len, unsigned int id) : memPtr(pMemPtr)
-			, dataLen(len)
-			, poolId(id)
-		{
-
-		}
-
-		~MemDataObj()
-		{
-
-		}
-
-		char* memPtr = nullptr;
-		unsigned int dataLen = 0;
-		unsigned int poolId = 0;
-	};
 
 	class MemDataObjPool
 	{
 	public:
 
-		MemDataObjPool(std::uint32_t dataSize, int poolMemObjNum, unsigned int poolId)
-			: mPoolObjSize(dataSize)
-			, mPoolMemObjNum(poolMemObjNum)
-			, mPoolId(poolId)
+		MemDataObjPool(char* poolPtr)		
 		{
-		
-			mTotalMemLen = dataSize * poolMemObjNum;
-			mSystemMemPtr = (char*)std::malloc(mTotalMemLen);
-			while (!mSystemMemPtr) {
-				mSystemMemPtr = (char*)std::malloc(mTotalMemLen);
-				std::this_thread::sleep_for(std::chrono::milliseconds(1));
-				printf("Warn: memory not enough, try malloc memory again!");
-			}
-
-			mAllDataObjVec.reserve(mPoolMemObjNum);
-			for (size_t i = 0; i < mPoolMemObjNum; i++)
-			{
-				char* memStart = mSystemMemPtr + i * mPoolObjSize;
-				mAllDataObjVec.emplace_back(memStart, mPoolObjSize, mPoolId);
-			}
-
-		}
-
-		//手动释放内存，不能析构中调用，否则vector容器扩容会自动触发析构
-		void destroy()
-		{
-			if (mSystemMemPtr) {
-				free(mSystemMemPtr);
-				mSystemMemPtr = nullptr;
-			}
+			mSystemMemPtr = poolPtr;
+			mAllocPtrNum = 0;
+			mTotalMemLen = MemPoolSize;
+			mCurMemPtr = mSystemMemPtr + sizeof(MemDataObjPool);
+			mHasMemSize = mTotalMemLen - sizeof(MemDataObjPool);
 		}
 
 
@@ -78,204 +39,228 @@ namespace JXNet
 			
 		}
 
-		MemDataObj& getMemDataObj()
+		char* allocPtr(unsigned int size)
 		{
-			MemDataObj& obj = mAllDataObjVec.back();
-			mAllDataObjVec.pop_back();
-			return obj;
+			//int modnum = size % 8;
+			//size = size + 8 - modnum;
+
+			size = (size + 7) & (~7);  //这里size不能是负数，向上对齐到8字节
+
+			assert( size + PTR_HEAD_SIZE <= mHasMemSize && "error: MemDataObjPool allocPtr failed, mem not enough!");
+			assert(mCurMemPtr > mSystemMemPtr && "error: MemDataObjPool allocPtr unknown error!");
+
+			unsigned long long offset = mCurMemPtr - mSystemMemPtr;
+			unsigned long long ptrHead = (offset << 32) | size;
+			//*(long long*)mCurMemPtr = ptrHead;
+			std::memcpy(mCurMemPtr, &ptrHead, sizeof(ptrHead));
+
+			char* resPtr = mCurMemPtr + PTR_HEAD_SIZE;
+
+			mCurMemPtr =  resPtr + size;
+
+			mHasMemSize = mHasMemSize - PTR_HEAD_SIZE - size;
+
+			mAllocPtrNum++;
+
+			return resPtr;
 		}
 
-		//归还到池中复用
-		void freeMemDataObj(MemDataObj& obj)
+		void freePtr(char* ptr)
 		{
-			assert(obj.memPtr >= mSystemMemPtr && (obj.memPtr < mSystemMemPtr + mTotalMemLen) && "error: The MemDataObj is not belog to pool!");
-			mAllDataObjVec.push_back(obj);
+			assert(ptr >= mSystemMemPtr && (ptr < mSystemMemPtr + mTotalMemLen) && "error: The MemDataObj is not belog to pool!");
+			
+			//char* realPtr = ptr - PTR_HEAD_SIZE;
+
+			//unsigned long long ptrHead;
+			//std::memcpy(&ptrHead, realPtr, sizeof(ptrHead));
+
+			//unsigned long long offset = (ptrHead >> 32);  // &0xFFFFFFFFULL;
+			//unsigned int size = static_cast<unsigned int>(ptrHead & 0xFFFFFFFFULL);
+
+			//char* systemPtr = realPtr - offset;
+
+			mAllocPtrNum--;
+		}
+	
+		//复用内存池
+		void reUsePool()
+		{
+			assert(mAllocPtrNum == 0 && "error: reUsePool failed!");
+			
+			mAllocPtrNum = 0;
+			mCurMemPtr = mSystemMemPtr + sizeof(MemDataObjPool);
+			mHasMemSize = mTotalMemLen - sizeof(MemDataObjPool);
 		}
 
 
-		//是否已经全部分配完了，无法继续分配
-		bool isEmpty()
+
+		//是否还有剩余内存可以分配指定大小
+		bool hasFreeMem( unsigned int size)
 		{
-			return mAllDataObjVec.empty();
-		}
-		//是否已经全部释放，可以释放池的内存
-		bool isFull()
-		{
-			return mAllDataObjVec.size() == mPoolMemObjNum;
+			size = (size + 7) & (~7);  //这里size不能是负数，向上对齐到8字节
+			bool hasfree = (size + PTR_HEAD_SIZE) <= mHasMemSize;
+			return hasfree;
 		}
 
 
-		//当前池已经分配的对象还没有释放的数量
-		size_t getRemainObjNum() { return mAllDataObjVec.size(); }
 		//当前池已经分配出去的对象数量(包含已经释放的)
-		std::uint32_t getAlloctedNum() { return mPoolMemObjNum - mAllDataObjVec.size(); }
-		//当前池可容纳的最多对象数量
-		std::uint32_t getMaxObjectNum() { return mPoolMemObjNum; }
+		std::uint32_t getAlloctedNum() { return mAllocPtrNum; }
 
 
 	protected:
 		char* mSystemMemPtr;  //内存地址
+		char* mCurMemPtr; //下一个可分配的指针地址
 		size_t mTotalMemLen;
-		unsigned int mPoolId = 0;
-		int mPoolObjSize = 128;
-		int mPoolMemObjNum = 1000;
-		std::vector<MemDataObj> mAllDataObjVec;
+		int mAllocPtrNum;  //分配了多少个出去，当为0的时候表示池可以被释放了
+		unsigned int mHasMemSize;  //还剩余的可分配内存大小
+
 
 	};
 
 
-	
 	class NetPackageMemPoolManager
 	{
 	public:
 
 		NetPackageMemPoolManager()
 		{
-		
+			mPoolThread = std::this_thread::get_id();
+
+			unsigned int totalMemLen = MemPoolSize;
+			char* systemMemPtr = (char*)std::malloc(totalMemLen);
+			while (!systemMemPtr) {
+				systemMemPtr = (char*)std::malloc(totalMemLen);
+				std::this_thread::sleep_for(std::chrono::milliseconds(1));
+				printf("Warn: memory not enough, try malloc memory again!");
+			}
+
+			MemDataObjPool* newPool = new (systemMemPtr) MemDataObjPool(systemMemPtr);
+			mMemObjectPools.push_back(newPool);
+
 		}
 		virtual ~NetPackageMemPoolManager()
 		{
-	
-			for (size_t i = 0; i < mMemObjectPools128.size(); i++)
+			assert(mPoolThread == std::this_thread::get_id() && "error: must destroy at same thread!");
+
+			mPoolsMutex.lock();
+			for (size_t i = 0; i < mRUsePools.size(); i++)
 			{
-				if (mMemObjectPools128[i].isFull())
-					mMemObjectPools128.at(i).destroy();
-				else
-					assert(mMemObjectPools128.at(i).isFull() && "error: memory leak detected!"); //还有内存没有归还到内存池发生泄露
+				MemDataObjPool* systemMemPtr = mRUsePools.at(i);
+				free(systemMemPtr);
 			}
-			for (size_t i = 0; i < mMemObjectPools256.size(); i++)
+			mRUsePools.clear();
+
+			for (size_t i = 0; i < mSubMitOtherThreadMemPools.size(); i++)
 			{
-				if (mMemObjectPools256[i].isFull())
-					mMemObjectPools256.at(i).destroy();
-				else
-					assert(mMemObjectPools256.at(i).isFull() && "error: memory leak detected!"); //还有内存没有归还到内存池发生泄露
+				MemDataObjPool* systemMemPtr = mSubMitOtherThreadMemPools.at(i);
+				free(systemMemPtr);
 			}
-			for (size_t i = 0; i < mMemObjectPools512.size(); i++)
-			{
-				if (mMemObjectPools512[i].isFull())
-					mMemObjectPools512.at(i).destroy();
-				else
-					assert(mMemObjectPools512.at(i).isFull() && "error: memory leak detected!"); //还有内存没有归还到内存池发生泄露
-			}
-			for (size_t i = 0; i < mMemObjectPools1024.size(); i++)
-			{
-				if (mMemObjectPools1024[i].isFull())
-					mMemObjectPools1024.at(i).destroy();
-				else
-					assert(mMemObjectPools1024.at(i).isFull() && "error: memory leak detected!"); //还有内存没有归还到内存池发生泄露
-			}
-			for (size_t i = 0; i < mMemObjectPools1400.size(); i++)
-			{
-				if (mMemObjectPools1400[i].isFull())
-					mMemObjectPools1400.at(i).destroy();
-				else
-					assert(mMemObjectPools1400.at(i).isFull() && "error: memory leak detected!"); //还有内存没有归还到内存池发生泄露
-			}
+			mSubMitOtherThreadMemPools.clear();
+			mPoolsMutex.unlock();
+
 		}
 
-		//目前只支持1400字节以及一下的内存块分配
-		MemDataObj& allocMemDataObj(int objSize)
+		//目前会按照8字节对齐分配，size不可以超过 MemPoolSize - sizeof(MemDataObjPool) 最大接近MemPoolSize|8M
+		char* allocPtr(int size)
 		{
-			assert(objSize <= 1400 && "error: only support allocMemDataObj size samll than 1400 byte!");
-			if (objSize <= 128)
+			assert(mPoolThread == std::this_thread::get_id() && "error: allocPtr must call at pool thread!");
+			assert(size < MemPoolSize - sizeof(MemDataObjPool) && "error: only support allocMemDataObj size samll than MemPoolSize byte!");
+			
+			if (!mMemObjectPools.back()->hasFreeMem(size))
 			{
-				for (int i = mMemObjectPools128.size() - 1; i > -1; i--)
-				{ 
-					if (!mMemObjectPools128.at(i).isEmpty())
-					{
-						return mMemObjectPools128.at(i).getMemDataObj();
-					}
-				}
-				unsigned int poolId = mMemObjectPools128.size();
-				mMemObjectPools128.emplace_back(128, 1000 * (poolId + 1), poolId);
-				return mMemObjectPools128.back().getMemDataObj();
-			}
-			else if (objSize <= 256)
-			{
-				for (int i = mMemObjectPools256.size() - 1; i > -1; i--)
+				bool reuse = false;
+				mPoolsMutex.lock();
+				if (mRUsePools.size() > 0)
 				{
-					if (!mMemObjectPools256.at(i).isEmpty())
-					{
-						return mMemObjectPools256.at(i).getMemDataObj();
-					}
+					MemDataObjPool* newPool = mRUsePools.back();
+					mRUsePools.pop_back();
+					mMemObjectPools.push_back(newPool);
+					reuse = true;
 				}
-				unsigned int poolId = mMemObjectPools256.size();
-				mMemObjectPools256.emplace_back(256, 1000 * (poolId + 1), poolId);
-				return mMemObjectPools256.back().getMemDataObj();
-			}
-			else if (objSize <= 512)
-			{
-				for (int i = mMemObjectPools512.size() - 1; i > -1; i--)
+				mPoolsMutex.unlock();
+
+				if (!reuse)
 				{
-					if (!mMemObjectPools512.at(i).isEmpty())
-					{
-						return mMemObjectPools512.at(i).getMemDataObj();
+					unsigned int totalMemLen = MemPoolSize;
+					char* systemMemPtr = (char*)std::malloc(totalMemLen);
+					while (!systemMemPtr) {
+						systemMemPtr = (char*)std::malloc(totalMemLen);
+						std::this_thread::sleep_for(std::chrono::milliseconds(1));
+						printf("Warn: memory not enough, try malloc memory again!");
 					}
+
+					MemDataObjPool* newPool = new (systemMemPtr) MemDataObjPool(systemMemPtr);
+					mMemObjectPools.push_back(newPool);
 				}
-				unsigned int poolId = mMemObjectPools512.size();
-				mMemObjectPools512.emplace_back(512, 1000 * (poolId + 1), poolId);
-				return mMemObjectPools512.back().getMemDataObj();
 			}
-			else if (objSize <= 1024)
-			{
-				for (int i = mMemObjectPools1024.size() - 1; i > -1; i--)
-				{
-					if (!mMemObjectPools1024.at(i).isEmpty())
-					{
-						return mMemObjectPools1024.at(i).getMemDataObj();
-					}
-				}
-				unsigned int poolId = mMemObjectPools1024.size();
-				mMemObjectPools1024.emplace_back(1024, 1000 * (poolId + 1), poolId);
-				return mMemObjectPools1024.back().getMemDataObj();
-			}
-			else if (objSize <= 1400)
-			{
-				for (int i = mMemObjectPools1400.size() - 1; i > -1; i--)
-				{
-					if (!mMemObjectPools1400.at(i).isEmpty())
-					{
-						return mMemObjectPools1400.at(i).getMemDataObj();
-					}
-				}
-				unsigned int poolId = mMemObjectPools1400.size();
-				mMemObjectPools1400.emplace_back(1400, 1000 * (poolId + 1), poolId);
-				return mMemObjectPools1400.back().getMemDataObj();
-			}
-			else
-			{
-				assert("error: not support size!");
-			}
+		
+			return mMemObjectPools.back()->allocPtr(size);
 		}
 
 
-		void freeMemDataObj(MemDataObj& pObject)
+		void freePtr(char* ptr)
 		{
-			if (pObject.dataLen <= 128)
-			{
-				mMemObjectPools128.at(pObject.poolId).freeMemDataObj(pObject);
-			}
-			else if (pObject.dataLen <= 256)
-			{
-				mMemObjectPools256.at(pObject.poolId).freeMemDataObj(pObject);
-			}
-			else if (pObject.dataLen <= 512)
-			{
-				mMemObjectPools512.at(pObject.poolId).freeMemDataObj(pObject);
-			}
-			else if (pObject.dataLen <= 1024)
-			{
-				mMemObjectPools1024.at(pObject.poolId).freeMemDataObj(pObject);
-			}
-			else if (pObject.dataLen <= 1400)
-			{
-				mMemObjectPools1400.at(pObject.poolId).freeMemDataObj(pObject);
-			}
+			assert(mPoolThread == std::this_thread::get_id() && "error: freePtr must call at pool thread!");
+			
+			char* realPtr = ptr - PTR_HEAD_SIZE;
+
+			unsigned long long ptrHead;
+			std::memcpy(&ptrHead, realPtr, sizeof(ptrHead));
+
+			unsigned long long offset = (ptrHead >> 32);  // &0xFFFFFFFFULL;
+			//unsigned int size = static_cast<unsigned int>(ptrHead & 0xFFFFFFFFULL);
+
+			char* memPoolPtr = realPtr - offset;
+
+			reinterpret_cast<MemDataObjPool*>(memPoolPtr)->freePtr(ptr);
+
 		}
 
-
-		std::vector<MemDataObjPool*> getAllObjectPools()
+		//在当前线程调用提交到另外一个线程去处理
+		void subMitAllMemPools()
 		{
+			assert(mPoolThread == std::this_thread::get_id() && "error: subMitAllMemPools must call at pool thread!");
+
+			mPoolsMutex.lock();
+			for (size_t i = 0; i < mMemObjectPools.size(); i++)
+			{
+				mSubMitOtherThreadMemPools.push_back(mMemObjectPools[i]);
+			}
+			mMemObjectPools.clear();
+			mPoolsMutex.unlock();
+
+			//立即放一个内存池回去不然下次分配失败报错
+			unsigned int totalMemLen = MemPoolSize;
+			char* systemMemPtr = (char*)std::malloc(totalMemLen);
+			while (!systemMemPtr) {
+				systemMemPtr = (char*)std::malloc(totalMemLen);
+				std::this_thread::sleep_for(std::chrono::milliseconds(1));
+				printf("Warn: memory not enough, try malloc memory again!");
+			}
+
+			MemDataObjPool* newPool = new (systemMemPtr) MemDataObjPool(systemMemPtr);
+			mMemObjectPools.push_back(newPool);
+		}
+
+		void getAllSubMitMemPools(std::vector<MemDataObjPool*>& outPools)
+		{
+			mPoolThread = std::this_thread::get_id();
+
+			mPoolsMutex.lock();
+			outPools.reserve(mSubMitOtherThreadMemPools.size());
+			outPools.swap(mSubMitOtherThreadMemPools);
+			mPoolsMutex.unlock();
+		}
+
+		//从另外一个线程调用，归还内存池
+		void reUseMemPool(MemDataObjPool* pool)
+		{
+			assert(mPoolThread == std::this_thread::get_id() && "error: reUseMemPool must call at pool thread!");
+
+			mPoolsMutex.lock();
+			mRUsePools.push_back(pool);
+			pool->reUsePool();
+			mPoolsMutex.unlock();
 		}
 
 		void getStats(std::string& desStr)
@@ -284,12 +269,17 @@ namespace JXNet
 		}
 
 	protected:
-		std::vector<MemDataObjPool> mMemObjectPools128; //128字节固定块大小的内存池
-		std::vector<MemDataObjPool> mMemObjectPools256; //256字节固定块大小的内存池
-		std::vector<MemDataObjPool> mMemObjectPools512; //512字节固定块大小的内存池
-		std::vector<MemDataObjPool> mMemObjectPools1024; //512字节固定块大小的内存池
-		std::vector<MemDataObjPool> mMemObjectPools1400; //1400字节固定块大小的内存池
+		std::vector<MemDataObjPool*> mMemObjectPools;
+			
+		//提交到另外一个线程进行读取的内存池
+		std::vector<MemDataObjPool*> mSubMitOtherThreadMemPools;
+		//从另外一个线程释放之后归还到当前线程可以复用的内存池
+		std::vector<MemDataObjPool*> mRUsePools;
+		std::mutex mPoolsMutex;  //锁定 mSubMitOtherThreadMemPools 和 mRUsePools
 
+		//拥有内存池的线程
+		std::thread::id mPoolThread;
+		
 
 	};
 
