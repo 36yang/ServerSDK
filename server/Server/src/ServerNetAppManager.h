@@ -89,28 +89,28 @@ namespace JXNet
 
 
 	// 单独相等判断
-	//struct PeerAddrEqual
-	//{
-	//	bool operator()(const JXNet::PeerAddr& a, const JXNet::PeerAddr& b) const
-	//	{
-	//		if (a.family != b.family)
-	//			return false;
+	struct PeerAddrEqual
+	{
+		bool operator()(const JXNet::PeerAddr& a, const JXNet::PeerAddr& b) const
+		{
+			if (a.family != b.family)
+				return false;
 
-	//		if (a.family == AF_INET)
-	//		{
-	//			return a.addr.v4.sin_addr.s_addr == b.addr.v4.sin_addr.s_addr
-	//				&& a.addr.v4.sin_port == b.addr.v4.sin_port;
-	//		}
-	//		else if (a.family == AF_INET6)
-	//		{
-	//			// 需要 flowinfo 就加上：a.addr.v6.sin6_flowinfo == b.addr.v6.sin6_flowinfo
-	//			return a.addr.v6.sin6_scope_id == b.addr.v6.sin6_scope_id
-	//				&& a.addr.v6.sin6_port == b.addr.v6.sin6_port
-	//				&& memcmp(&a.addr.v6.sin6_addr, &b.addr.v6.sin6_addr, sizeof(in6_addr)) == 0;
-	//		}
-	//		return false;
-	//	}
-	//};
+			if (a.family == AF_INET)
+			{
+				return a.addr.v4.sin_addr.s_addr == b.addr.v4.sin_addr.s_addr
+					&& a.addr.v4.sin_port == b.addr.v4.sin_port;
+			}
+			else if (a.family == AF_INET6)
+			{
+				// 需要 flowinfo 就加上：a.addr.v6.sin6_flowinfo == b.addr.v6.sin6_flowinfo
+				return a.addr.v6.sin6_scope_id == b.addr.v6.sin6_scope_id
+					&& a.addr.v6.sin6_port == b.addr.v6.sin6_port
+					&& memcmp(&a.addr.v6.sin6_addr, &b.addr.v6.sin6_addr, sizeof(in6_addr)) == 0;
+			}
+			return false;
+		}
+	};
 
 
 
@@ -316,7 +316,7 @@ namespace JXNet
 			//等待连接的udp客户端
 			std::vector<UdpClient> mToConnectUdpClient;
 			//已经连接的udp客户端
-			phmap::flat_hash_map<PeerAddr, UdpClient, PeerAddrHash> mConnectedUdpClient;
+			phmap::flat_hash_map<PeerAddr, UdpClient, PeerAddrHash, PeerAddrEqual> mConnectedUdpClient;
 			//phmap::parallel_flat_hash_map<int, int> m;//需要并发访问用parallel
 
 		//}
