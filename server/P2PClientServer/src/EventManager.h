@@ -274,17 +274,13 @@ public:
 			if (it != currentEventListenerList.end())
 			{
 				std::vector<EventListenerInterface*>* listenerList = it->second;
-				for (size_t k = 0; k < listenerList->size(); k++)
+				for (std::vector<EventListenerInterface*>::iterator itr = listenerList->begin(); itr != listenerList->end(); itr++)
 				{
-					EventListenerInterface* listener = listenerList->at(k);
-					for (std::vector<EventListenerInterface*>::iterator itr = listenerList->begin(); itr != listenerList->end(); itr++)
+					if (!(*itr)->bMaskDelete)
 					{
-						if (!(*itr)->bMaskDelete)
+						if (!(*itr)->trigger(msg.eventType, msg.userData))  //如果返回false，停止消息分发
 						{
-							if (!(*itr)->trigger(msg.eventType, msg.userData))  //如果返回false，停止消息分发
-							{
-								break;
-							}
+							break;
 						}
 					}
 				}
