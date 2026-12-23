@@ -19,6 +19,9 @@
     <Filter Include="源文件\ui">
       <UniqueIdentifier>{8d5af92a-fd10-465c-a2bf-fcaa7cffe84a}</UniqueIdentifier>
     </Filter>
+    <Filter Include="源文件\kcp">
+      <UniqueIdentifier>{242b597d-61f7-4f36-9f55-ad3ceeb03f03}</UniqueIdentifier>
+    </Filter>
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="main.cpp">
@@ -56,6 +59,9 @@
     </ClCompile>
     <ClCompile Include="src\ui\MainWindow.cpp">
       <Filter>源文件\ui</Filter>
+    </ClCompile>
+    <ClCompile Include="..\..\dependencies\kcp\ikcp.c">
+      <Filter>源文件\kcp</Filter>
     </ClCompile>
   </ItemGroup>
   <ItemGroup>
@@ -100,6 +106,9 @@
     </ClInclude>
     <ClInclude Include="src\ui\MainWindow.h">
       <Filter>源文件\ui</Filter>
+    </ClInclude>
+    <ClInclude Include="..\..\dependencies\kcp\ikcp.h">
+      <Filter>源文件\kcp</Filter>
     </ClInclude>
   </ItemGroup>
 </Project>

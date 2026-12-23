@@ -27,6 +27,10 @@
 #include "src/EventManager.h"
 #include "src/GdiFontLoader.h"
 
+JXEngine::TaskManager* JXEngine::TaskManager::mDelayInstace = nullptr;
+JXEngine::TaskManager* JXEngine::TaskManager::mInstance = nullptr;
+JXEngine::EventManager* JXEngine::EventManager::mInstance = nullptr;
+
 
 
 // Data
