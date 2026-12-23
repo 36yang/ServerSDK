@@ -10,6 +10,7 @@
 
 #include "NetAppManager.h"
 #include "TaskManager.h"
+#include "EventManager.h"
 
 #include <functional>
 
@@ -17,38 +18,18 @@
 namespace JXNet
 {
 	NetAppManager* NetAppManager::mInstance = nullptr;
-    //共享内存池队列，主线程启动网络线程前会先初始化60个，后续支持动态增加
-    moodycamel::ReaderWriterQueue<ShareDataMem> gShareMemQueue;
 
+    void alloc_tcp_buffer(uv_handle_t* handle, size_t suggested_size, uv_buf_t* buf) {
+        buf->base = static_cast<char*>(std::malloc(suggested_size));
+        buf->len = static_cast<decltype(buf->len)>(suggested_size);
+    }
 
-    void alloc_buffer(uv_handle_t* /*handle*/, size_t suggested_size, uv_buf_t* buf) {
+    //udp分配的buff长度很小不足1500字节
+    void alloc_udp_buffer(uv_handle_t* handle, size_t suggested_size, uv_buf_t* buf) {
         /*buf->base = static_cast<char*>(std::malloc(suggested_size));
         buf->len = static_cast<decltype(buf->len)>(suggested_size);*/
 
-        ShareDataMem shareData;
-        if (gShareMemQueue.try_dequeue<ShareDataMem>(shareData))
-        {
-            if (shareData.dataLen >= suggested_size)
-            {
-                buf->base = shareData.memPtr;
-                buf->len = shareData.dataLen;
-            }
-            else {
-                free(shareData.memPtr);
-                shareData.memPtr = static_cast<char*>(std::malloc(suggested_size));
-                shareData.dataLen = suggested_size;
-                buf->base = shareData.memPtr;
-                buf->len = shareData.dataLen;
-            }
-        }
-        else
-        {
-            shareData.memPtr = static_cast<char*>(std::malloc(suggested_size));
-            shareData.dataLen = suggested_size;
-            buf->base = shareData.memPtr;
-            buf->len = shareData.dataLen;
-        }
-
+        NetAppManager::getInstance()->_alloc_udp_buffer(handle, suggested_size, buf);
     }
 
 
@@ -73,22 +54,12 @@ namespace JXNet
 
     void on_tcp_send_done(uv_write_t* req, int status)
     {
-        MainThreadCommand* cmd = static_cast<MainThreadCommand*>(req->data);
-        if (status < 0) {
-            std::fprintf(stderr, "[client] on_tcp_send_done() failed: %s\n", uv_strerror(status));
-        }
-        delete cmd;
-        delete req;
+        NetAppManager::getInstance()->_on_tcp_send_done(req, status);
     }
 
     void on_udp_send_done(uv_udp_send_t* req, int status)
     {
-        MainThreadCommand* cmd = static_cast<MainThreadCommand*>(req->data);
-        if (status < 0) {
-            std::fprintf(stderr, "[client] on_udp_send_done() failed: %s\n", uv_strerror(status));
-        }
-        delete cmd;
-        delete req;
+        NetAppManager::getInstance()->_on_udp_send_done(req, status);
     }
 
     //udp接受到数据回调addr表示对端地址
@@ -98,9 +69,9 @@ namespace JXNet
     }
    
 
-	NetAppManager::NetAppManager()
+	NetAppManager::NetAppManager() : mUdpConnectTimes(1)
 	{
-
+        JXEngine::EventManager::getInstance()->addEventListener(this, &NetAppManager::on_connect_msg, (int)MessageId::MSG_S2C_UdpConnect);
 	}
 
 	NetAppManager::~NetAppManager()
@@ -126,7 +97,6 @@ namespace JXNet
 
         uv_tcp_init(loop, &m_tcp_socket);
         uv_udp_init(loop, &m_udp_socket);
-        uv_udp_init(loop, &m_udp_p2pSocket);// p2p
 
         sockaddr_in local_addr{};
         uv_ip4_addr("127.0.0.1", 0, &local_addr);    //本地端口填0，系统随机分配端口
@@ -134,84 +104,143 @@ namespace JXNet
 
         uv_tcp_bind(&m_tcp_socket, reinterpret_cast<const sockaddr*>(&local_addr), 0);
         //获取刚才绑定的地址，得到系统分配的随机端口
-        uv_tcp_getsockname(&m_tcp_socket, reinterpret_cast<sockaddr*>(&local_addr), &len);
-        //udp绑定到同一个本地端口
-        uv_udp_bind(&m_udp_socket, reinterpret_cast<const sockaddr*>(&local_addr), 0);
-
-    
-        uv_ip4_addr("127.0.0.1", 3656, &m_server_addr);
-        uv_connect_t connect_req;
-        int r = uv_tcp_connect(&connect_req, &m_tcp_socket, reinterpret_cast<const sockaddr*>(&m_server_addr), on_connect);
-        if (r != 0) {
-            std::fprintf(stderr, "[client] uv_tcp_connect failed: %s\n", uv_strerror(r));
-            //return false;
-        }
+uv_tcp_getsockname(&m_tcp_socket, reinterpret_cast<sockaddr*>(&local_addr), &len);
+//udp绑定到同一个本地端口
+uv_udp_bind(&m_udp_socket, reinterpret_cast<const sockaddr*>(&local_addr), 0);
+//开始接收数据
+int r = uv_udp_recv_start(&m_udp_socket, alloc_udp_buffer, on_udp_recv_cb);
+if (r != 0) {
+    std::fprintf(stderr, "[client] uv_udp_recv_start failed: %s\n", uv_strerror(r));
+}
 
 
+uv_ip4_addr("127.0.0.1", 3656, &m_server_addr);
+uv_connect_t connect_req;
+r = uv_tcp_connect(&connect_req, &m_tcp_socket, reinterpret_cast<const sockaddr*>(&m_server_addr), on_connect);
+if (r != 0) {
+    std::fprintf(stderr, "[client] uv_tcp_connect failed: %s\n", uv_strerror(r));
+    //return false;
+}
 
-        uv_ip4_addr("127.0.0.1", 0, &local_addr);    //本地端口填0，系统随机分配端口
-        //用于p2p通信的socket绑定到本地
-        uv_udp_bind(&m_udp_p2pSocket, reinterpret_cast<const sockaddr*>(&local_addr), 0);
-        //获取刚才绑定的地址，得到系统分配的随机端口，需要将端口给其它用户进行NAT打洞连接
-        uv_udp_getsockname(&m_udp_p2pSocket, reinterpret_cast<sockaddr*>(&local_addr), &len);
-        m_p2p_port = local_addr.sin_port;
-
-
-        // 连接阶段的超时保护
-        uv_timer_init(loop, &m_timer);
-        uv_timer_start(&m_timer, on_timer, 5000, 0);
-
-    
-        r = uv_async_init(loop, &m_async, on_async_cmd);
-        if (r != 0) {
-            std::fprintf(stderr, "[client] uv_async_init failed: %s\n", uv_strerror(r));
-        }
-
-        //会阻塞进入网络事件循环，不占用cpu，内核事件驱动
-        r = uv_run(loop, UV_RUN_DEFAULT);    //UV_RUN_ONCE  UV_RUN_NOWAIT
+// 连接阶段的超时保护
+uv_timer_init(loop, &m_timer);
+uv_timer_start(&m_timer, on_timer, 5000, 0);
 
 
-        int res = uv_loop_close(loop);
-        if (res == UV_EBUSY) //没有关闭成功还有未释放的handle
-        {
-            fprintf(stderr, "[net] uv_loop_close failed: %s\n", uv_strerror(res));
-            uv_print_all_handles(loop, stderr);   // Debug 下定位漏关的 handle
-        }
+
+r = uv_async_init(loop, &m_async, on_async_cmd);
+if (r != 0) {
+    std::fprintf(stderr, "[client] uv_async_init failed: %s\n", uv_strerror(r));
+}
+
+//会阻塞进入网络事件循环，不占用cpu，内核事件驱动
+r = uv_run(loop, UV_RUN_DEFAULT);    //UV_RUN_ONCE  UV_RUN_NOWAIT
 
 
-        m_loop = nullptr;
+int res = uv_loop_close(loop);
+if (res == UV_EBUSY) //没有关闭成功还有未释放的handle
+{
+    fprintf(stderr, "[net] uv_loop_close failed: %s\n", uv_strerror(res));
+    uv_print_all_handles(loop, stderr);   // Debug 下定位漏关的 handle
+}
+
+
+m_loop = nullptr;
     }
 
 
 
-	void NetAppManager::update(float dtime)
-	{
-		
-		
-	}
+    void NetAppManager::update(float dtime, void* data)
+    {
+        handle_net_package();
 
-	bool NetAppManager::start(int tcpPort, int udpPort)
-	{
+    }
+
+    void NetAppManager::update_udp_connect(float dtime, void* data)
+    {
+
+        if (mUdpConnectTimes >= 3)
+        {
+            printf("error:udp connected failed!");
+            JXEngine::EventManager::getInstance()->emitEvent(1, nullptr);
+            return;
+        }
+
+        mUdpConnectTimes++;
+
+        do_udp_connect();
+    }
+
+    bool NetAppManager::start(int tcpPort, int udpPort)
+    {
+        //初始化网络线程接收数据的内存池，接收数据写入的内存从这申请，内存池队列，必须从主线程初始化和入队,默认初始化6M,每一个都是单独分配可以独立释放
+        for (size_t i = 0; i < 4000; i++)  //大约6M->4468
+        {
+            ShareMemoryData data;
+            data.memPtr = (char*)malloc(1408);
+            while (data.memPtr == nullptr)
+            {
+                data.memPtr = (char*)malloc(1408);
+                std::this_thread::sleep_for(std::chrono::microseconds(500));
+            }
+            data.dataLen = 1408;
+            mRecvDataMemoryQueue.enqueue(data);
+        }
+
 
         if (!mNetThread)
         {
             mNetThread = new std::thread(std::bind(&NetAppManager::net_thread_loop, this, std::placeholders::_1), this);
         }
 
-		
-		
-		return true;
-	}
+        JXEngine::TaskManager::getInstance()->addTaskFunction(this, &NetAppManager::update);
+
+        return true;
+    }
+
+
+
+    bool NetAppManager::on_connect_msg(int eventType, void* package)
+    {
+        if (eventType != (int)MessageId::MSG_S2C_UdpConnect)
+            return true;
+
+        NetPackage* pkg = (NetPackage*)package;
+       
+
+
+
+        return false; //停止消息分发
+    }
 
     void NetAppManager::stop()
     {
+        JXEngine::TaskManager::getInstance()->removeTaskFunction(this, &NetAppManager::update);
+
         uv_async_send(&m_async);
     }
 
 
 
 
-    void NetAppManager::_on_connect(uv_connect_t* /*req*/, int status) 
+    void NetAppManager::_alloc_udp_buffer(uv_handle_t* handle, size_t suggested_size, uv_buf_t* buf)
+    {
+        ShareMemoryData shareData;
+        if (mRecvDataMemoryQueue.try_dequeue<ShareMemoryData>(shareData))
+        {
+            //注意这里len可能小于suggested_size, 只能接收小于1400字节大小的udp包
+            buf->base = shareData.memPtr;
+            buf->len = shareData.dataLen;
+            buf->len |= 0x80000000;  //首位设置成1表示内存池分配不用释放
+        }
+        else
+        {
+            buf->base = static_cast<char*>(std::malloc(suggested_size));
+            buf->len = suggested_size;
+        }
+    }
+
+    void NetAppManager::_on_connect(uv_connect_t* /*req*/, int status)
     {
         if (status < 0) {
             std::fprintf(stderr, "[client] connect 127.0.0.1:3656 failed: %s\n", uv_strerror(status));
@@ -222,17 +251,13 @@ namespace JXNet
         b_connected = true;
         uv_timer_stop(&m_timer);
         std::printf("[client] connected to 127.0.0.1:3656\n");
-        uv_read_start(reinterpret_cast<uv_stream_t*>(&m_tcp_socket), alloc_buffer, on_read);
-
-
-        //tcp已经连接成功，尝试udp连接使用自定义的协议
-        do_udp_connect();
+        uv_read_start(reinterpret_cast<uv_stream_t*>(&m_tcp_socket), alloc_tcp_buffer , on_read);
 
 
         if (uv_tty_init(m_loop, &m_stdin_tty, 0, 1) == 0) {
             stdin_is_tty = true;
             uv_tty_set_mode(&m_stdin_tty, UV_TTY_MODE_NORMAL);
-            uv_read_start(reinterpret_cast<uv_stream_t*>(&m_stdin_tty), alloc_buffer, on_stdin_read);
+            uv_read_start(reinterpret_cast<uv_stream_t*>(&m_stdin_tty), alloc_tcp_buffer, on_stdin_read);
             std::printf("[client] type a message and press Enter, 'quit' to exit\n");
         }
         else {
@@ -242,6 +267,41 @@ namespace JXNet
             send_text("ping\n");
             uv_timer_start(&m_timer, on_timer, 1500, 0);
         }
+    }
+
+    void NetAppManager::_on_tcp_send_done(uv_write_t* req, int status)
+    {
+
+        MainSendCommand* cmd = static_cast<MainSendCommand*>(req->data);
+        if (status < 0) {
+            std::fprintf(stderr, "[client] on_tcp_send_done() failed: %s\n", uv_strerror(status));
+        }
+        if (!cmd->bFreeData)
+        {
+            ShareMemoryData shareData{ cmd->data, cmd->totalLen };
+            mSendDataMemoryQueue.enqueue(shareData);
+        }
+
+        delete cmd;
+        delete req;
+    }
+
+    void NetAppManager::_on_udp_send_done(uv_udp_send_t* req, int status)
+    {
+
+        MainSendCommand* cmd = static_cast<MainSendCommand*>(req->data);
+        if (status < 0) {
+            std::fprintf(stderr, "[client] on_udp_send_done() failed: %s\n", uv_strerror(status));
+        }
+
+        if (!cmd->bFreeData)
+        {
+            ShareMemoryData shareData{ cmd->data, cmd->totalLen };
+            mSendDataMemoryQueue.enqueue(shareData);
+        }
+
+        delete cmd;
+        delete req;
     }
 
 
@@ -399,19 +459,52 @@ namespace JXNet
         
     }
 
+    MainSendCommand* NetAppManager::createMainSendCommand(MainCommandID id)
+    {
+        MainSendCommand* cmd = new MainSendCommand();
+        
+        ShareMemoryData memoryData;
+        if (mSendDataMemoryQueue.try_dequeue(memoryData))
+        {
+            cmd->bFreeData = false;
+            cmd->data = memoryData.memPtr;
+            cmd->dataLen = memoryData.dataLen;
+            cmd->cmdId = id;
+            return cmd;
+        }
+        else
+        {
+            cmd->dataLen = 1472;
+            cmd->data = new char[cmd->dataLen];
+            cmd->bFreeData = true;
+            cmd->cmdId = id;
+            return cmd;
+        }
+
+
+        return nullptr;
+    }
+
+    void NetAppManager::sendMainCommand(MainSendCommand* sendCmd)
+    {
+        mSendCmdQueue.enqueue(sendCmd);
+      
+        //唤醒网络线程
+        int r = uv_async_send(&m_async);
+        assert(r == 0);
+    }
+
     void NetAppManager::send_tcp_data(const char* data, unsigned int dataLen, bool freeData /*= true*/)
     {
         //std::lock_guard<std::mutex> lockguard(mCommadMutex);
        
-        JXNet::MainThreadCommand* cmd = new JXNet::MainThreadCommand();
+        JXNet::MainSendCommand* cmd = new JXNet::MainSendCommand();
         cmd->data = (char*)data;
         cmd->dataLen = dataLen;
         cmd->cmdId = JXNet::MainCommandID::CMD_TCP_SEND;
         cmd->bFreeData = freeData;
 
-        mCommadMutex.lock();
-        mCommandVec.push_back(cmd);
-        mCommadMutex.unlock();
+        mSendCmdQueue.enqueue(cmd);
     
         //唤醒网络线程
         int r = uv_async_send(&m_async);
@@ -423,33 +516,43 @@ namespace JXNet
     {
         //std::lock_guard<std::mutex> lockguard(mCommadMutex);
 
-        JXNet::MainThreadCommand* cmd = new JXNet::MainThreadCommand();
+        JXNet::MainSendCommand* cmd = new JXNet::MainSendCommand();
         cmd->data = (char*)data;
         cmd->dataLen = dataLen;
         cmd->cmdId = JXNet::MainCommandID::CMD_UDP_SEND;
         cmd->bFreeData = freeData;
 
-        mCommadMutex.lock();
-        mCommandVec.push_back(cmd);
-        mCommadMutex.unlock();
+        mSendCmdQueue.enqueue(cmd);
 
         //唤醒网络线程
        int r = uv_async_send(&m_async);
         assert(r == 0);
     }
 
-    void NetAppManager::handle_net_package(NetPackage& package)
+    void NetAppManager::handle_net_package()
     {
+
+        NetPackage package(MessageId::MSG_NONE, nullptr, 0);
         if (mNetPackageQueue.try_dequeue(package))
         {
             printf("MessageId:%d\n", package.msgId);
 
+            if (package.msgId != MessageId::MSG_NONE )
+            {
+                assert((int)package.msgId < 65535 && "error: msgId invalide!");
+                //网络消息分发出去做解析处理
+                JXEngine::EventManager::getInstance()->emitEvent((int)package.msgId, &package, JXEngine::EventManager::EmitImmediately);
+            }
 
-            //这里做解析处理
 
             //网络包处理完成之后内存复用
-            ShareDataMem memData(package);
-            gShareMemQueue.enqueue(memData);
+            ShareMemoryData memData;
+            memData.memPtr = package.pPoolPtr;
+            memData.dataLen = package.totalLen;
+            
+            //归还到内存池复用，这里会自动增加内存池
+            mRecvDataMemoryQueue.emplace(memData);
+          
         }
     
 
@@ -459,95 +562,85 @@ namespace JXNet
 
     void NetAppManager::_on_async_cmd(uv_async_t* h)
     {
-     
-        std::lock_guard<std::mutex> lk(mCommadMutex);
 
-        for (size_t i = 0; i < mCommandVec.size(); i++)
+        MainSendCommand* cmd = nullptr;
+        while (mSendCmdQueue.try_dequeue(cmd))
         {
-            // 在这里 uv_udp_send / uv_write 发送
-            MainThreadCommand* cmd = mCommandVec.at(i);
-
             switch (cmd->cmdId)
             {
-            case MainCommandID::CMD_TCP_SEND:
-            {
-                if (cmd->dataLen == 0 || cmd->data == nullptr)
+                case MainCommandID::CMD_TCP_SEND:
+                {
+                    if (cmd->dataLen == 0 || cmd->data == nullptr)
+                        break;
+                    uv_write_t* req = new uv_write_t();
+                    req->data = cmd;
+                    uv_buf_t buf = uv_buf_init(cmd->data, cmd->dataLen);
+                    int r = uv_write(req, reinterpret_cast<uv_stream_t*>(&m_tcp_socket), &buf, 1, on_tcp_send_done);
+                    if (r != 0) {
+                        std::fprintf(stderr, "[client] uv_write failed: %s\n", uv_strerror(r));
+                        delete cmd;
+                    }
                     break;
-                uv_write_t* req = new uv_write_t();
-                req->data = cmd;
-                uv_buf_t buf = uv_buf_init(cmd->data, cmd->dataLen);
-                int r = uv_write(req, reinterpret_cast<uv_stream_t*>(&m_tcp_socket), &buf, 1, on_tcp_send_done);
-                if (r != 0) {
-                    std::fprintf(stderr, "[client] uv_write failed: %s\n", uv_strerror(r));
-                    delete cmd;
                 }
-            }
-                break;
-            case MainCommandID::CMD_UDP_SEND:
-            {
-                if (cmd->dataLen == 0 || cmd->data == nullptr)
+                case MainCommandID::CMD_UDP_SEND:
+                {
+                    if (cmd->dataLen == 0 || cmd->data == nullptr)
+                        break;
+                    uv_udp_send_t* req = new uv_udp_send_t();
+                    req->data = cmd;
+                    uv_buf_t buf = uv_buf_init(cmd->data, cmd->dataLen);
+                    int r = uv_udp_send(req, &m_udp_socket, &buf, 1, reinterpret_cast<const sockaddr*>(&m_server_addr), on_udp_send_done);
+                    if (r != 0) {
+                        std::fprintf(stderr, "[client] CMD_UDP_SEND failed: %s\n", uv_strerror(r));
+                        delete cmd;
+                    }
                     break;
-                uv_udp_send_t* req = new uv_udp_send_t();
-                req->data = cmd;
-                uv_buf_t buf = uv_buf_init(cmd->data, cmd->dataLen);
-                int r = uv_udp_send(req, &m_udp_socket, &buf, 1, reinterpret_cast<const sockaddr*>(&m_server_addr), on_udp_send_done);
-                if (r != 0) {
-                    std::fprintf(stderr, "[client] CMD_UDP_SEND failed: %s\n", uv_strerror(r));
-                    delete cmd;
                 }
-            }
-                break;
-            case MainCommandID::CMD_P2P_SEND:
-            {
-                if (cmd->dataLen == 0 || cmd->data == nullptr)
+                case MainCommandID::CMD_P2P_SEND:
+                {
+                    
+                }
+                case MainCommandID::CMD_STOP:
+                {
+                    _close_all();
                     break;
-                uv_udp_send_t* req = new uv_udp_send_t();
-                req->data = cmd;
-                uv_buf_t buf = uv_buf_init(cmd->data, cmd->dataLen);
-                int r = uv_udp_send(req, &m_udp_p2pSocket, &buf, 1, reinterpret_cast<const sockaddr*>(&m_server_addr), on_udp_send_done);
-                if (r != 0) {
-                    std::fprintf(stderr, "[client] CMD_UDP_SEND failed: %s\n", uv_strerror(r));
-                    delete cmd;
                 }
-            }
-                break;
-            case MainCommandID::CMD_STOP:
-            {
-                _close_all();
-            }
-                break;
-            default:
-                break;
+                default:
+                    break;
             }
         }
-        mCommandVec.clear();
+
        
     }
 
     void NetAppManager::do_udp_connect()
     {
 
-        uv_udp_send_t* req = new uv_udp_send_t();
-      
-        int dataLen = 4;
-        char* data = new char[dataLen];
+        if (mUdpConnectTimes > 3)
+            mUdpConnectTimes = 1;
+
+        MainSendCommand* cmd = createMainSendCommand(MainCommandID::CMD_UDP_SEND);
+
+        char* data = cmd->data;
+        data[0] = UN_RELIABLE_CHANNEL; //不可靠信道
+        data += KCP_OUT_HEADER_SIZE;
+        unsigned short msgId = htons((unsigned short)MessageId::MSG_C2S_UdpConnect); //转成网络字节序
+        memcmp(data, &msgId, sizeof(unsigned short));
+        data += sizeof(unsigned short);
+        
         data[0] = 'h';
         data[1] = 'i';
         data[2] = 'c';
         data[3] = '\0';
+        data += 4;
+        cmd->dataLen = data - cmd->data;
 
-        uv_buf_t buf = uv_buf_init(data, dataLen);
-        int r = uv_udp_send(req, &m_udp_socket, &buf, 1, reinterpret_cast<const sockaddr*>(&m_server_addr), on_udp_send_done);
-        if (r != 0) {
-            std::fprintf(stderr, "[client] do_udp_connect() failed: %s\n", uv_strerror(r));
-            delete[] data;
-        }
-
-        //开始接收数据
-        r = uv_udp_recv_start(&m_udp_socket, alloc_buffer, on_udp_recv_cb);
-        if (r != 0) {
-            std::fprintf(stderr, "[client] uv_udp_recv_start failed: %s\n", uv_strerror(r));
-        }
+        sendMainCommand(cmd);
+        
+        JXEngine::TaskManager::getInstance()->removeTaskFunction(this, &NetAppManager::update_udp_connect);
+        //3秒后如果没收到连接返回则重新执行连接
+        JXEngine::TaskManager::getInstance()->addTaskFunction(this, &NetAppManager::update_udp_connect, 1, 3.0f, 0);
+       
     }
 
 
@@ -561,7 +654,6 @@ namespace JXNet
         uv_read_stop(reinterpret_cast<uv_stream_t*>(&m_tcp_socket));
         //udp socket停止接收数据
         uv_udp_recv_stop(&m_udp_socket);
-        uv_udp_recv_stop(&m_udp_p2pSocket);
 
         if (stdin_is_tty && !uv_is_closing(reinterpret_cast<uv_handle_t*>(&m_stdin_tty))) {
             uv_close(reinterpret_cast<uv_handle_t*>(&m_stdin_tty), nullptr);
@@ -578,9 +670,7 @@ namespace JXNet
         if (!uv_is_closing(reinterpret_cast<uv_handle_t*>(&m_udp_socket))) {
             uv_close(reinterpret_cast<uv_handle_t*>(&m_udp_socket), nullptr);
         }
-        if (!uv_is_closing(reinterpret_cast<uv_handle_t*>(&m_udp_p2pSocket))) {
-            uv_close(reinterpret_cast<uv_handle_t*>(&m_udp_p2pSocket), nullptr);
-        }
+      
 
         //会让uv_run()返回
         uv_stop(m_loop);
@@ -588,12 +678,12 @@ namespace JXNet
     }
 
 
-    //------------------------------- MainThreadCommand---------------------//
-    MainThreadCommand::MainThreadCommand() : cmdId(MainCommandID::CMD_NONE)
+    //------------------------------- MainSendCommand---------------------//
+    MainSendCommand::MainSendCommand() : cmdId(MainCommandID::CMD_NONE)
     {
 
     }
-    MainThreadCommand::~MainThreadCommand()
+    MainSendCommand::~MainSendCommand()
     {
         if (data != nullptr && bFreeData)
         {
@@ -654,18 +744,5 @@ namespace JXNet
     }
 
 
-    ShareDataMem::ShareDataMem()
-    {
-    }
-
-    ShareDataMem::ShareDataMem(NetPackage& pkg)
-    {
-        memPtr = pkg.pPoolPtr;
-        dataLen = pkg.totalLen;
-    }
-
-    ShareDataMem::~ShareDataMem()
-    {
-    }
 } //namespace JXNet
 
