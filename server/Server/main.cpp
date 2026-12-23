@@ -355,9 +355,30 @@ int main() {
 
     JXNet::ServerNetAppManager::getInstance()->start(4, 6);
 
+    JXNet::NetPackage netPackage(JXNet::MessageId::MSG_NONE, nullptr, 0, 0);
     while (true)
     {
         Sleep(1);
+        if (JXNet::ServerNetAppManager::getInstance()->handle_net_package(netPackage))
+        {
+            //解析网络数据包
+            switch (netPackage.pkgId)
+            {
+            case (int)JXNet::MessageId::MSG_C2S_UdpConnect:
+
+            default:
+                break;
+            }
+
+
+
+
+            //归还内存到网络线程复用
+            JXNet::ServerNetAppManager::getInstance()->reuse_net_package(netPackage);
+        }
+
+
+
 
 
     }
