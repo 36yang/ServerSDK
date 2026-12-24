@@ -14,6 +14,8 @@
 #include <thread>
 #include <mutex>
 #include <vector>
+#include <cstdint>
+#include <atomic>
 
 #include <kcp/ikcp.h>
 #include "readerwriterqueue/readerwriterqueue.h"
@@ -27,6 +29,38 @@ namespace JXNet
 #define KCP_OUT_HEADER_SIZE 1  //额外1字节头区分可靠或者不可靠信道（不可靠信道不走kcp
 #define RELIABLE_CHANNEL 0b00000011  //可靠信道头
 #define UN_RELIABLE_CHANNEL  0b00001111  //不可靠信道头
+#define HANDSHAKE_CHANNEL  0b00000001  //握手信道头，明文且不走kcp
+
+#define RECV_BUFFER_SIZE 1408  //接收内存池单块大小，等于udp最大包长
+#define SESSION_STRING_LEN 32  //session 十六进制字符串长度
+#define HANDSHAKE_RETRY_INTERVAL 0.5f  //握手重发间隔，秒
+#define HANDSHAKE_TIMEOUT 5.0f  //握手总超时，秒
+#define HEARTBEAT_INTERVAL 3.0f  //心跳间隔，秒
+#define NET_TICK_INTERVAL_MS 20  //网络线程定时器间隔
+
+
+	//握手包结果码，必须和服务端保持一致
+	enum class UdpConnectResult : std::uint8_t
+	{
+		OK = 0,
+		SESSION_INVALID = 1,
+		ADDR_MISMATCH = 2,
+		SERVER_BUSY = 3,
+	};
+
+	//所有握手包统一使用这个固定长度结构，紧跟1字节信道头
+#pragma pack(push, 1)
+	struct UdpHandshake
+	{
+		std::uint16_t msgId;   //MessageId
+		std::uint32_t seq;     //客户端握手序号，服务端原样回显
+		std::uint32_t conv;    //服务端下发，客户端用它创建kcp
+		std::uint8_t result;   //UdpConnectResult
+		char session[SESSION_STRING_LEN + 1];  //十六进制session字符串
+	};
+#pragma pack(pop)
+
+#define HANDSHAKE_PACKET_SIZE (KCP_OUT_HEADER_SIZE + sizeof(UdpHandshake))
 	
 	class NetAppManager;
 	// 异步写请求，持有待发送数据直到写完成
@@ -55,21 +89,38 @@ namespace JXNet
 	} PeerAddr;
 
 
+	//kcp 的 user 数据，存放该连接的对端地址，给 output 回调回包用
+	struct UdpKcpContext
+	{
+		PeerAddr addr;
+	};
+
+	//udp连接状态
+	enum class UdpClientState : int
+	{
+		PENDING = 0,
+		CONNECTED = 1,
+	};
+
 	struct UdpClient {
 		UdpClient() {
+			kcp = nullptr;
 			timeoutTime = 0;
 			clientData = nullptr;
-			clinetState = 0;
+			clinetState = (int)UdpClientState::PENDING;
+			conv = 0;
 		}
 
 		//udp可靠发包用
 		ikcpcb* kcp = nullptr;
-		std::int64_t timeoutTime; //超时时间,需要减去serverStartTime, 收到客户端心跳包更新，大概三个心跳包时间 + 3s
-		void* clientData;
+		std::int64_t timeoutTime; //超时时间,收到服务端心跳包更新
+		void* clientData;  //UdpKcpContext*
 		//struct sockaddr clientAddr;  //sockaddr 仅能支持ipv4
 		//支持保存ipv4/ipv6
 		PeerAddr clientAddr;  //sockaddr 仅能支持ipv4
 		int clinetState;
+		std::string session;  //服务端下发的会话字符串
+		std::uint32_t conv = 0;  //kcp 会话号，与服务端一致
 	};
 
 	struct PeerAddrHash
@@ -128,7 +179,10 @@ namespace JXNet
 		CMD_NONE = 0,
 		CMD_TCP_SEND = 1,  //通过tcp socket向服务器发送数据
 		CMD_UDP_SEND,	//通过udp socket 向服务器发送数据
+		CMD_KCP_SEND,  //通过kcp发送可靠udp数据包
 		CMD_P2P_SEND,	//通过p2p的udp socket向其它客户端发送数据
+		CMD_UDP_CONNECT,	//发起udp连接握手
+		CMD_UDP_DISCONNECT,	//主动断开udp连接或取消正在进行的握手
 		CMD_STOP,		//停止网络线程
 	};
 
@@ -159,7 +213,9 @@ namespace JXNet
 		MSG_Register,  //注册
 		MSG_Login, //登录
 		MSG_GetUsers, //获取当前在线的用户
-	
+		MSG_C2S_UdpConnectVerify,  //客户端带上session发起二次连接
+		MSG_S2C_UdpConnectSuccess, //服务端校验通过，正式接入并返回conv
+		MSG_Heartbeat,  //心跳包
 	
 	};
 
@@ -177,6 +233,8 @@ namespace JXNet
 		unsigned int sendTick = 0; //包发送的时候服务器端的tick， 超时丢弃处理
 		//只读数据块地址，不能手动释放
 		const char* pDataStart = nullptr;
+		//内存是否来自接收内存池，归还路径不同
+		bool fromRecvPool = false;
 	
 	private:
 		//原始共享内存池队列里面的地址，用完后归还，不能释放，网络线程结束时统一释放
@@ -206,16 +264,18 @@ namespace JXNet
 		void net_thread_loop(NetAppManager* netMgr);
 
 		void update(float dtime, void* data);
-		//udp连接发送不可靠包，如果指定时间没有收到回复就重新发包，超过次数则报告网络无法连通
-		void update_udp_connect(float dtime, void* data);
 
 		bool start(int tcpPort, int udpPort);
 
+		//主线程调用：发起udp连接握手，内部投递命令到网络线程执行，已连接时忽略
 		void do_udp_connect();
 
-		//处理服务器返回的连接回复
-		bool on_connect_msg(int eventType, void* package);
-		
+		//主线程调用：主动断开udp连接并取消正在进行的握手
+		void disconnect();
+
+		//发送握手包，只能在网络线程调用
+		void send_handshake(std::uint16_t msgId, std::uint32_t conv, const std::string& session);
+
 		void stop();
 
 		void send_text(const std::string& text);
@@ -227,7 +287,7 @@ namespace JXNet
 
 		void send_tcp_data(const char* data, unsigned int dataLen, bool freeData = true);
 
-		void send_udp_data(const char* data, unsigned int dataLen, bool freeData = true);
+		void send_udp_data(const char* data, unsigned int dataLen, bool realible = false, bool freeData = false);
 
 		//在将数据包分配到主线程处理
 		void handle_net_package();
@@ -250,12 +310,37 @@ namespace JXNet
 		//udp接受到数据回调addr表示对端地址
 		void _on_udp_recv_cb(uv_udp_t* handle, ssize_t nread, const uv_buf_t* buf, const struct sockaddr* addr, unsigned flags);
 
+		//解析并处理一个完整的udp数据报，data所有权移交给本函数
+		void process_udp_packet(char* data, ssize_t nread, bool fromPool);
+		//发送一个udp包到服务端，内部自动拷贝数据
+		void send_udp_packet(const void* data, int len);
+
 
 		void _on_timer(uv_timer_t* /*handle*/);
+
+		//握手重试、kcp收发、心跳定时器
+		void _on_udp_timer(uv_timer_t* /*handle*/);
 
 		void _on_async_cmd(uv_async_t* h);
 
 		void _close_all();
+
+		//主线程把用完的接收缓冲归还内存池，主线程是池队列唯一生产者
+		void return_recv_buffer(char* ptr);
+		//网络线程内部回收接收缓冲，只进网络线程本地空闲表，不跨线程入队
+		void recycle_recv_buffer(char* ptr);
+		//网络线程执行：重置握手状态并发送首个连接包，已连接时忽略
+		void _on_udp_connect();
+		//网络线程执行：释放kcp连接并取消握手
+		void _on_udp_disconnect();
+		//处理服务端返回的握手回复，只能在网络线程调用
+		void handle_handshake_reply(const char* data, ssize_t nread);
+		//用服务端下发的conv创建kcp
+		bool create_kcp(std::uint32_t conv, const std::string& session);
+		//把kcp重组完成的数据全部投递给主线程
+		void drain_kcp_recv();
+		//kcp底层发包回调
+		static int _kcp_output_cb(const char* buf, int len, ikcpcb* kcp, void* user);
 
 
 	protected:
@@ -267,6 +352,8 @@ namespace JXNet
 		static NetAppManager* mInstance;
 
 		std::thread* mNetThread = nullptr;
+		//网络线程uv_async_init完成后置true，主线程据此判断能否安全调用uv_async_send
+		std::atomic<bool> mAsyncReady{ false };
 	
 
 		//主线程发送数据的内存池，发送数据写入的内存从这申请，内存池队列，必须从网络线程初始化和入队
@@ -278,7 +365,7 @@ namespace JXNet
 
 
 
-		//网络线程接收数据的内存池，接收数据写入的内存从这申请，内存池队列，必须从主线程初始化和入队,默认初始化6M,每一个都是单独分配可以独立释放
+		//接收数据的内存池队列：主线程是唯一生产者，网络线程是唯一消费者
 		moodycamel::ReaderWriterQueue<ShareMemoryData> mRecvDataMemoryQueue;
 		//无锁队列，网络线程产生的数据包，在主线程解析处理
 		moodycamel::ReaderWriterQueue<NetPackage> mNetPackageQueue;
@@ -292,14 +379,28 @@ namespace JXNet
 			uv_loop_t* m_loop = nullptr;
 			uv_tcp_t m_tcp_socket;   //公网服务器客户端，处理下载等任务
 			uv_udp_t m_udp_socket;   //公网服务器客户端，当p2p连接失败发送udp包给服务器做中转用
-			ikcpcb* m_kcp = nullptr;  //可靠udp通信
-			sockaddr_in m_server_addr{};
+			sockaddr_in m_server_addr{};      //tcp 服务器地址
+			sockaddr_in m_server_udp_addr{};  //udp 服务器地址，端口和tcp不同
 			uv_async_t m_async;
 			uv_tty_t m_stdin_tty;
-			uv_timer_t m_timer;
+			uv_timer_t m_timer;      //tcp 连接超时保护
+			uv_timer_t m_udp_timer;  //握手重试、kcp收发、心跳
 			bool b_connected = false;
 			bool stdin_is_tty = false;
-			unsigned char mUdpConnectTimes = 0; //每3ms一次最多尝试三次连接
+
+			//udp 握手与连接状态
+			bool bUdpConnected = false;
+			int mHandshakePhase = 0;  //0未开始 1已发首个连接包 2已发二次连接包
+			std::uint32_t mHandshakeSeq = 0;
+			std::uint32_t mPendingConv = 0;
+			std::string mPendingSession;
+			float mHandshakeRetryTimer = 0.0f;
+			float mHandshakeElapsed = 0.0f;
+			float mHeartbeatTimer = 0.0f;
+			float mTickElapsed = 0.0f;
+			PeerAddr mServerPeerAddr{};  //udp 服务器的对端地址，也是已连接表的key
+			//网络线程本地接收缓冲空闲表，只允许网络线程访问
+			std::vector<char*> mLocalRecvBuffers;
 
 
 			//等待连接的udp客户端

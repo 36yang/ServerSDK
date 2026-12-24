@@ -299,6 +299,8 @@ int main(int, char**)
     }
 
     JXNet::NetAppManager::getInstance()->start(222, 333);
+    //演示用：主线程主动发起udp连接；实际业务里应在点击登录等时机调用，断开后也可随时重新调用
+    JXNet::NetAppManager::getInstance()->do_udp_connect();
 
 
     ImVec4 clear_color = ImVec4(0.45f, 0.55f, 0.60f, 1.00f);
@@ -348,6 +350,20 @@ int main(int, char**)
         ImGui_ImplDX9_NewFrame();
         ImGui_ImplWin32_NewFrame();
         ImGui::NewFrame();
+
+        //驱动网络包处理与定时任务
+        {
+            static double lastTime = ImGui::GetTime();
+            double nowTime = ImGui::GetTime();
+            float dt = (float)(nowTime - lastTime);
+            lastTime = nowTime;
+            if (dt <= 0.0f || dt > 0.2f)
+                dt = 0.016f;  //拖动窗口等长帧钳制，避免任务时间被拉爆
+
+            JXEngine::TaskManager::getInstance()->update(dt);
+            JXEngine::EventManager::getInstance()->update();
+        }
+
         //整个程序窗口的绘制入口
         mainWindow.draw();
 
