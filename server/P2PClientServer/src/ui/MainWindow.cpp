@@ -97,10 +97,14 @@ namespace JXEngine
                 int strLen = strlen(mInputStr);
                 if (strLen > 0)
                 {
-                    char* strCopy = new char[strLen + 1];
-                    memcpy(strCopy, mInputStr, strLen);
-                    strCopy[strLen] = '\0';
-                    JXNet::NetAppManager::getInstance()->send_udp_data(strCopy, strLen + 1);
+                    //零拷贝：直接申请预留信道头与消息号的发送包，把载荷写进去后提交
+                    JXNet::UdpSendPacket* packet = JXNet::NetAppManager::getInstance()->alloc_udp_packet(
+                        (unsigned int)strLen + 1, JXNet::MessageId::MSG_NONE, false);
+                    if (packet != nullptr)
+                    {
+                        memcpy(packet->payloadStart(), mInputStr, (size_t)strLen + 1);
+                        JXNet::NetAppManager::getInstance()->submit_udp_packet(packet);
+                    }
                 }
             }
             

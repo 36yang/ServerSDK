@@ -251,6 +251,30 @@ namespace JXNet
 	};
 
 
+	//一次分配的UDP发送包：命令头、uv发送请求、预留信道字节、消息号、payload 全部在同一块内存中
+	//主线程调用 alloc_udp_packet 申请，直接往 payloadStart() 写数据，再调用 submit_udp_packet 提交
+	struct UdpSendPacket
+	{
+		MainSendCommand cmd;   //位于头部偏移0，命令队列直接复用
+		uv_udp_send_t req;     //异步udp发送请求
+		unsigned int payloadLen = 0;  //payload长度
+		unsigned int totalLen = 0;    //数据区总长度，包含1字节信道头和MessageId
+		bool reliable = false;
+		//数据区紧跟结构体之后：[data[0] 信道字节][MessageId][payload]
+		char data[1];
+
+		char* bodyStart() { return data + KCP_OUT_HEADER_SIZE; }  //[MessageId][payload]
+		char* payloadStart() { return bodyStart() + sizeof(MessageId); }
+	};
+
+	//网络线程内部直接发送用的轻量块：uv请求 + 1字节信道头 + 数据体，一次分配
+	struct UdpRawSendBlock
+	{
+		uv_udp_send_t req;
+		char data[1];  //data[0]信道字节，data+1数据体
+	};
+
+
 
 	class NetAppManager
 	{
@@ -289,6 +313,13 @@ namespace JXNet
 
 		void send_udp_data(const char* data, unsigned int dataLen, bool realible = false, bool freeData = false);
 
+		//主线程调用：申请一块已预留信道头和消息号的udp发送缓冲（一次分配）
+		//返回nullptr表示长度超限；调用方往 payloadStart() 写 payloadLen 字节后调用 submit_udp_packet
+		//reliable=true走kcp可靠信道，false走udp不可靠信道
+		UdpSendPacket* alloc_udp_packet(unsigned int payloadLen, MessageId msgId = MessageId::MSG_NONE, bool reliable = false);
+		//主线程调用：提交发送，缓冲所有权移交网络线程，发送或写入kcp后自动释放
+		void submit_udp_packet(UdpSendPacket* packet);
+
 		//在将数据包分配到主线程处理
 		void handle_net_package();
 
@@ -312,8 +343,14 @@ namespace JXNet
 
 		//解析并处理一个完整的udp数据报，data所有权移交给本函数
 		void process_udp_packet(char* data, ssize_t nread, bool fromPool);
-		//发送一个udp包到服务端，内部自动拷贝数据
-		void send_udp_packet(const void* data, int len);
+		//网络线程内部：申请一块预留信道头的发送块，往 data+KCP_OUT_HEADER_SIZE 写数据后提交
+		UdpRawSendBlock* alloc_raw_udp_block(unsigned int payloadLen);
+		void submit_raw_udp_block(UdpRawSendBlock* block, unsigned int payloadLen);
+		//释放发送块（发送完成回调或发送失败时调用）
+		void release_udp_packet(UdpSendPacket* packet);
+		static void release_raw_udp_block(UdpRawSendBlock* block);
+		static void _on_udp_packet_send_done(uv_udp_send_t* req, int status);
+		static void _on_udp_raw_send_done(uv_udp_send_t* req, int status);
 
 
 		void _on_timer(uv_timer_t* /*handle*/);
@@ -362,6 +399,9 @@ namespace JXNet
 		char* mSendDataMemory = nullptr;
 		//网络线程发送的数据的队列，主线程入队，网络线程出队
 		moodycamel::ReaderWriterQueue<MainSendCommand*> mSendCmdQueue;
+
+		//UDP发送包回收队列：网络线程释放后归还，主线程复用（网络线程唯一生产者，主线程唯一消费者）
+		moodycamel::ReaderWriterQueue<UdpSendPacket*> mReturnedSendPacketQueue;
 
 
 

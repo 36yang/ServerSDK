@@ -13,11 +13,87 @@
 #include "EventManager.h"
 
 #include <functional>
+#include <cstddef>
+#include <new>
 
 
 namespace JXNet
 {
 	NetAppManager* NetAppManager::mInstance = nullptr;
+
+	//UDP发送包内存池最多缓存的空闲块数量，超出直接释放
+	static const unsigned int SEND_PACKET_POOL_MAX = 1024;
+
+	//kcp segment 定长内存池
+	//kcp 的所有内部申请都会走 ikcp_allocator 注册的钩子：segment之外还有kcpcb/buffer/acklist
+	//按块大小区分：不大于最大分片块（IKCPSEG头 + mss）的统一从定长池分配，更大的回退malloc
+	namespace
+	{
+		const std::uint32_t KCP_ALLOC_MAGIC_POOL = 0x4B43504Cu;    //"KCPL"
+		const std::uint32_t KCP_ALLOC_MAGIC_MALLOC = 0x4B434D4Du;  //"KCPM"
+		struct alignas(16) KcpAllocHeader
+		{
+			std::uint32_t magic;
+			std::uint32_t reserved;
+			std::uint64_t reserved2;
+		};
+
+		//kcp mss = mtu - IKCP_OVERHEAD(24)
+		constexpr size_t KCP_OVERHEAD_SIZE = 24;
+		constexpr size_t KCP_SEG_BLOCK_SIZE = sizeof(IKCPSEG) + (KCP_UDP_MTU - KCP_OVERHEAD_SIZE);
+		constexpr size_t KCP_SEG_BLOCK_TOTAL = sizeof(KcpAllocHeader) + KCP_SEG_BLOCK_SIZE;
+		constexpr size_t KCP_SEG_POOL_MAX = 2048;
+
+		//kcp的分配和释放都发生在网络线程，空闲块表只允许网络线程访问
+		std::vector<char*> gKcpSegmentFreeBlocks;
+
+		void* kcp_pool_alloc(size_t size)
+		{
+			if (size > KCP_SEG_BLOCK_SIZE) {
+				//kcp->buffer、扩容后的acklist等大块走系统malloc
+				char* raw = static_cast<char*>(malloc(sizeof(KcpAllocHeader) + size));
+				if (raw == nullptr)
+					return nullptr;
+				reinterpret_cast<KcpAllocHeader*>(raw)->magic = KCP_ALLOC_MAGIC_MALLOC;
+				return raw + sizeof(KcpAllocHeader);
+			}
+
+			char* raw = nullptr;
+			if (!gKcpSegmentFreeBlocks.empty()) {
+				raw = gKcpSegmentFreeBlocks.back();
+				gKcpSegmentFreeBlocks.pop_back();
+			}
+			else {
+				raw = static_cast<char*>(malloc(KCP_SEG_BLOCK_TOTAL));
+				if (raw == nullptr)
+					return nullptr;
+			}
+			reinterpret_cast<KcpAllocHeader*>(raw)->magic = KCP_ALLOC_MAGIC_POOL;
+			return raw + sizeof(KcpAllocHeader);
+		}
+
+		void kcp_pool_free(void* ptr)
+		{
+			if (ptr == nullptr)
+				return;
+
+			char* raw = static_cast<char*>(ptr) - sizeof(KcpAllocHeader);
+			const std::uint32_t magic = reinterpret_cast<KcpAllocHeader*>(raw)->magic;
+			if (magic == KCP_ALLOC_MAGIC_POOL && gKcpSegmentFreeBlocks.size() < KCP_SEG_POOL_MAX) {
+				gKcpSegmentFreeBlocks.push_back(raw);
+				return;
+			}
+			free(raw);
+		}
+
+		void kcp_pool_clear()
+		{
+			for (size_t i = 0; i < gKcpSegmentFreeBlocks.size(); i++) {
+				free(gKcpSegmentFreeBlocks[i]);
+			}
+			gKcpSegmentFreeBlocks.clear();
+		}
+	}
 
     void alloc_tcp_buffer(uv_handle_t* handle, size_t suggested_size, uv_buf_t* buf) {
         buf->base = static_cast<char*>(std::malloc(suggested_size));
@@ -108,15 +184,8 @@ namespace JXNet
         uv_loop_t* loop = uv_default_loop();
         m_loop = loop;
 
-        //kcp 内部缓冲区多留1字节给信道头
-        ikcp_allocator(
-            [](size_t size) -> void* {
-                char* p = (char*)malloc(KCP_OUT_HEADER_SIZE + size);
-                return p ? p + KCP_OUT_HEADER_SIZE : nullptr;
-            },
-            [](void* p) {
-                if (p) free((char*)p - KCP_OUT_HEADER_SIZE);
-            });
+        //kcp 内部segment分配走定长内存池，大块分配回退malloc
+        ikcp_allocator(kcp_pool_alloc, kcp_pool_free);
 
         uv_tcp_init(loop, &m_tcp_socket);
         uv_udp_init(loop, &m_udp_socket);
@@ -627,40 +696,66 @@ namespace JXNet
 
     void NetAppManager::send_handshake(std::uint16_t msgId, std::uint32_t conv, const std::string& session)
     {
-        char packet[HANDSHAKE_PACKET_SIZE] = { 0 };
-        packet[0] = (char)HANDSHAKE_CHANNEL;
+        UdpRawSendBlock* block = alloc_raw_udp_block((unsigned int)sizeof(UdpHandshake));
+        if (block == nullptr)
+            return;
 
-        UdpHandshake hs{};
-        hs.msgId = msgId;
-        hs.seq = mHandshakeSeq;
-        hs.conv = conv;
-        hs.result = (std::uint8_t)UdpConnectResult::OK;
+        block->data[0] = (char)HANDSHAKE_CHANNEL;
+        UdpHandshake* hs = reinterpret_cast<UdpHandshake*>(block->data + KCP_OUT_HEADER_SIZE);
+        *hs = UdpHandshake{};
+        hs->msgId = msgId;
+        hs->seq = mHandshakeSeq;
+        hs->conv = conv;
+        hs->result = (std::uint8_t)UdpConnectResult::OK;
         if (!session.empty())
-            memcpy(hs.session, session.data(), session.size() > SESSION_STRING_LEN ? SESSION_STRING_LEN : session.size());
-        memcpy(packet + KCP_OUT_HEADER_SIZE, &hs, sizeof(hs));
+            memcpy(hs->session, session.data(), session.size() > SESSION_STRING_LEN ? SESSION_STRING_LEN : session.size());
 
-        send_udp_packet(packet, (int)sizeof(packet));
+        submit_raw_udp_block(block, (unsigned int)sizeof(UdpHandshake));
     }
 
 
-    void NetAppManager::send_udp_packet(const void* data, int len)
+    UdpRawSendBlock* NetAppManager::alloc_raw_udp_block(unsigned int payloadLen)
     {
-        if (data == nullptr || len <= 0 || len > MAX_PACKET_SIZE)
+        if (payloadLen + KCP_OUT_HEADER_SIZE > MAX_PACKET_SIZE)
+            return nullptr;
+
+        char* raw = (char*)::operator new(sizeof(UdpRawSendBlock) + payloadLen);
+        return new (raw) UdpRawSendBlock();
+    }
+
+
+    void NetAppManager::submit_raw_udp_block(UdpRawSendBlock* block, unsigned int payloadLen)
+    {
+        if (block == nullptr)
             return;
 
-        char* sendData = new char[len];
-        memcpy(sendData, data, (size_t)len);
-
-        uv_udp_send_t* req = new uv_udp_send_t();
-        req->data = sendData;
-        uv_buf_t buf = uv_buf_init(sendData, (unsigned int)len);
-        int r = uv_udp_send(req, &m_udp_socket, &buf, 1
-            , reinterpret_cast<const sockaddr*>(&m_server_udp_addr), on_udp_send_buffer_done);
+        uv_buf_t buf = uv_buf_init(block->data, payloadLen + KCP_OUT_HEADER_SIZE);
+        int r = uv_udp_send(&block->req, &m_udp_socket, &buf, 1
+            , reinterpret_cast<const sockaddr*>(&m_server_udp_addr), _on_udp_raw_send_done);
         if (r != 0) {
             std::fprintf(stderr, "[client] udp send failed: %s\n", uv_strerror(r));
-            delete[] sendData;
-            delete req;
+            release_raw_udp_block(block);
         }
+    }
+
+
+    void NetAppManager::release_raw_udp_block(UdpRawSendBlock* block)
+    {
+        if (block == nullptr)
+            return;
+        block->~UdpRawSendBlock();
+        ::operator delete(block);
+    }
+
+
+    void NetAppManager::_on_udp_raw_send_done(uv_udp_send_t* req, int status)
+    {
+        if (status < 0) {
+            std::fprintf(stderr, "[client] udp send failed: %s\n", uv_strerror(status));
+        }
+        UdpRawSendBlock* block = reinterpret_cast<UdpRawSendBlock*>(
+            reinterpret_cast<char*>(req) - offsetof(UdpRawSendBlock, req));
+        release_raw_udp_block(block);
     }
 
 
@@ -669,11 +764,15 @@ namespace JXNet
         if (user == nullptr || len <= 0 || len + KCP_OUT_HEADER_SIZE > MAX_PACKET_SIZE)
             return -1;
 
-        char packet[MAX_PACKET_SIZE];
-        packet[0] = (char)RELIABLE_CHANNEL;
-        memcpy(packet + KCP_OUT_HEADER_SIZE, buf, (size_t)len);
+        //一次分配：请求、预留信道头和数据体在同一个块里，只需把kcp分片拷贝一次
+        NetAppManager* mgr = getInstance();
+        UdpRawSendBlock* block = mgr->alloc_raw_udp_block((unsigned int)len);
+        if (block == nullptr)
+            return -1;
 
-        getInstance()->send_udp_packet(packet, len + KCP_OUT_HEADER_SIZE);
+        block->data[0] = (char)RELIABLE_CHANNEL;
+        memcpy(block->data + KCP_OUT_HEADER_SIZE, buf, (size_t)len);
+        mgr->submit_raw_udp_block(block, (unsigned int)len);
         return 0;
     }
 
@@ -718,12 +817,13 @@ namespace JXNet
         if (mHeartbeatTimer >= HEARTBEAT_INTERVAL) {
             mHeartbeatTimer = 0.0f;
 
-            char packet[KCP_OUT_HEADER_SIZE + sizeof(MessageId)];
-            packet[0] = (char)UN_RELIABLE_CHANNEL;
-            MessageId msgId = MessageId::MSG_Heartbeat;
-            memcpy(packet + KCP_OUT_HEADER_SIZE, &msgId, sizeof(msgId));
-
-            send_udp_packet(packet, (int)sizeof(packet));
+            UdpRawSendBlock* block = alloc_raw_udp_block((unsigned int)sizeof(MessageId));
+            if (block != nullptr) {
+                block->data[0] = (char)UN_RELIABLE_CHANNEL;
+                MessageId msgId = MessageId::MSG_Heartbeat;
+                memcpy(block->data + KCP_OUT_HEADER_SIZE, &msgId, sizeof(msgId));
+                submit_raw_udp_block(block, (unsigned int)sizeof(MessageId));
+            }
         }
     }
 
@@ -817,21 +917,100 @@ namespace JXNet
     }
 
 
-    void NetAppManager::send_udp_data(const char* data, unsigned int dataLen, bool realible = false, bool freeData = false)
+    void NetAppManager::send_udp_data(const char* data, unsigned int dataLen, bool realible, bool freeData)
     {
-        //std::lock_guard<std::mutex> lockguard(mCommadMutex);
+        if (data == nullptr || dataLen == 0)
+            return;
 
-        JXNet::MainSendCommand* cmd = new JXNet::MainSendCommand();
-        cmd->data = (char*)data;
-        cmd->dataLen = dataLen;
-        cmd->cmdId = realible ? JXNet::MainCommandID::CMD_KCP_SEND : JXNet::MainCommandID::CMD_UDP_SEND;
-        cmd->bFreeData = freeData;
+        //兼容旧接口：拷贝调用方数据到发送包，freeData为true时顺带释放调用方内存
+        UdpSendPacket* packet = alloc_udp_packet(dataLen, MessageId::MSG_NONE, realible);
+        if (packet == nullptr)
+            return;
+        memcpy(packet->payloadStart(), data, dataLen);
+        if (freeData)
+            delete[] const_cast<char*>(data);
 
-        mSendCmdQueue.enqueue(cmd);
+        submit_udp_packet(packet);
+    }
 
-        //唤醒网络线程
-       int r = uv_async_send(&m_async);
-        assert(r == 0);
+
+    UdpSendPacket* NetAppManager::alloc_udp_packet(unsigned int payloadLen, MessageId msgId, bool reliable)
+    {
+        //不可靠信道：[1字节信道][MessageId][payload] <= MAX_PACKET_SIZE
+        //可靠信道：[MessageId][payload] 作为一条kcp消息，长度不超过KCP_UDP_MTU，保证接收端能放进固定池
+        const unsigned int headerLen = KCP_OUT_HEADER_SIZE + (unsigned int)sizeof(MessageId);
+        const unsigned int totalLen = headerLen + payloadLen;
+        if (reliable) {
+            if (totalLen - KCP_OUT_HEADER_SIZE > KCP_UDP_MTU)
+                return nullptr;
+        }
+        else {
+            if (totalLen > MAX_PACKET_SIZE)
+                return nullptr;
+        }
+
+        //优先复用网络线程归还的池块，池空时按需分配固定大小块（能装下MAX_PACKET_SIZE）
+        UdpSendPacket* packet = nullptr;
+        if (!mReturnedSendPacketQueue.try_dequeue(packet)) {
+            char* raw = (char*)::operator new(sizeof(UdpSendPacket) + MAX_PACKET_SIZE);
+            packet = new (raw) UdpSendPacket();
+        }
+
+        packet->cmd.cmdId = reliable ? MainCommandID::CMD_KCP_SEND : MainCommandID::CMD_UDP_SEND;
+        packet->cmd.data = nullptr;      //数据区在包内部，不属于MainSendCommand释放
+        packet->cmd.dataLen = totalLen;
+        packet->cmd.totalLen = totalLen;
+        packet->cmd.bFreeData = false;
+        packet->req.data = nullptr;
+
+        packet->payloadLen = payloadLen;
+        packet->totalLen = totalLen;
+        packet->reliable = reliable;
+
+        //一次性把信道字节和消息号写到包内预留位置，调用方只需要写payload
+        packet->data[0] = (char)(reliable ? RELIABLE_CHANNEL : UN_RELIABLE_CHANNEL);
+        memcpy(packet->bodyStart(), &msgId, sizeof(MessageId));
+        return packet;
+    }
+
+
+    void NetAppManager::submit_udp_packet(UdpSendPacket* packet)
+    {
+        if (packet == nullptr)
+            return;
+
+        mSendCmdQueue.enqueue(&packet->cmd);
+        if (mAsyncReady.load()) {
+            int r = uv_async_send(&m_async);
+            assert(r == 0);
+        }
+    }
+
+
+    void NetAppManager::release_udp_packet(UdpSendPacket* packet)
+    {
+        if (packet == nullptr)
+            return;
+
+        //网络线程归还发送包给主线程复用，池满则直接释放
+        if (mReturnedSendPacketQueue.size_approx() < SEND_PACKET_POOL_MAX) {
+            mReturnedSendPacketQueue.enqueue(packet);
+        }
+        else {
+            packet->~UdpSendPacket();
+            ::operator delete(packet);
+        }
+    }
+
+
+    void NetAppManager::_on_udp_packet_send_done(uv_udp_send_t* req, int status)
+    {
+        if (status < 0) {
+            std::fprintf(stderr, "[client] udp send failed: %s\n", uv_strerror(status));
+        }
+        UdpSendPacket* packet = reinterpret_cast<UdpSendPacket*>(
+            reinterpret_cast<char*>(req) - offsetof(UdpSendPacket, req));
+        getInstance()->release_udp_packet(packet);
     }
 
     void NetAppManager::handle_net_package()
@@ -880,40 +1059,41 @@ namespace JXNet
                 }
                 case MainCommandID::CMD_UDP_SEND:
                 {
-                    if (cmd->dataLen == 0 || cmd->data == nullptr || !bUdpConnected)
-                    {
-                        delete cmd;
+                    //发送包一次分配完成，这里零分配零拷贝，直接uv_udp_send
+                    UdpSendPacket* packet = reinterpret_cast<UdpSendPacket*>(
+                        reinterpret_cast<char*>(cmd) - offsetof(UdpSendPacket, cmd));
+                    if (!bUdpConnected) {
+                        release_udp_packet(packet);
                         break;
                     }
 
-                    //不可靠信道：[信道][消息号][数据]
-                    unsigned int totalLen = KCP_OUT_HEADER_SIZE + (unsigned int)sizeof(MessageId) + cmd->dataLen;
-                    if (totalLen <= MAX_PACKET_SIZE)
-                    {
-                        char* sendData = new char[totalLen];
-                        sendData[0] = (char)UN_RELIABLE_CHANNEL;
-                        MessageId msgId = MessageId::MSG_NONE;
-                        memcpy(sendData + KCP_OUT_HEADER_SIZE, &msgId, sizeof(msgId));
-                        memcpy(sendData + KCP_OUT_HEADER_SIZE + sizeof(msgId), cmd->data, cmd->dataLen);
-
-                        uv_udp_send_t* req = new uv_udp_send_t();
-                        req->data = sendData;
-                        uv_buf_t buf = uv_buf_init(sendData, totalLen);
-                        int r = uv_udp_send(req, &m_udp_socket, &buf, 1
-                            , reinterpret_cast<const sockaddr*>(&m_server_udp_addr), on_udp_send_buffer_done);
-                        if (r != 0) {
-                            std::fprintf(stderr, "[client] CMD_UDP_SEND failed: %s\n", uv_strerror(r));
-                            delete[] sendData;
-                            delete req;
-                        }
+                    uv_buf_t buf = uv_buf_init(packet->data, packet->totalLen);
+                    int r = uv_udp_send(&packet->req, &m_udp_socket, &buf, 1
+                        , reinterpret_cast<const sockaddr*>(&m_server_udp_addr), _on_udp_packet_send_done);
+                    if (r != 0) {
+                        std::fprintf(stderr, "[client] CMD_UDP_SEND failed: %s\n", uv_strerror(r));
+                        release_udp_packet(packet);
                     }
-
-                    delete cmd;
                     break;
                 }
                 case MainCommandID::CMD_KCP_SEND:
                 {
-
+                    UdpSendPacket* packet = reinterpret_cast<UdpSendPacket*>(
+                        reinterpret_cast<char*>(cmd) - offsetof(UdpSendPacket, cmd));
+                    if (bUdpConnected) {
+                        auto itr = mConnectedUdpClient.find(mServerPeerAddr);
+                        if (itr != mConnectedUdpClient.end() && itr->second.kcp != nullptr) {
+                            //可靠信道数据体为[MessageId][payload]，ikcp_send会同步拷贝进kcp分片缓冲
+                            const int bodyLen = (int)packet->totalLen - KCP_OUT_HEADER_SIZE;
+                            int r = ikcp_send(itr->second.kcp, packet->bodyStart(), bodyLen);
+                            if (r < 0)
+                                std::fprintf(stderr, "[client] ikcp_send failed: %d\n", r);
+                            else
+                                ikcp_flush(itr->second.kcp);
+                        }
+                    }
+                    //ikcp_send已拷贝完成（或未连接/发送失败），发送包立即释放
+                    release_udp_packet(packet);
                     break;
                 }
 
@@ -1058,6 +1238,18 @@ namespace JXNet
             free(mLocalRecvBuffers[i]);
         }
         mLocalRecvBuffers.clear();
+
+        //释放UDP发送包回收队列缓存
+        {
+            UdpSendPacket* packet = nullptr;
+            while (mReturnedSendPacketQueue.try_dequeue(packet)) {
+                packet->~UdpSendPacket();
+                ::operator delete(packet);
+            }
+        }
+
+        //kcp都已释放，清空segment内存池
+        kcp_pool_clear();
 
         if (stdin_is_tty && !uv_is_closing(reinterpret_cast<uv_handle_t*>(&m_stdin_tty))) {
             uv_close(reinterpret_cast<uv_handle_t*>(&m_stdin_tty), nullptr);
