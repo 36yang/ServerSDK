@@ -16,7 +16,7 @@
 
 namespace JXNet
 {
-	static const int MemPoolSize = 1024 * 1024 * 8;   //8M每个内存池的大小
+	static const int MemPoolSize = 1024 * 1024;   //1M每个内存池的大小，降低单块被长生命周期对象占用时的浪费及多进程启动内存
 	#define PTR_HEAD_SIZE 8  //8字节指针头 // offset|size|...
 
 
@@ -160,7 +160,7 @@ namespace JXNet
 
 		}
 
-		//目前会按照8字节对齐分配，size不可以超过 MemPoolSize - sizeof(MemDataObjPool) 最大接近MemPoolSize|8M
+		//目前会按照8字节对齐分配，size不可以超过 MemPoolSize - sizeof(MemDataObjPool)，最大接近MemPoolSize(1M)
 		char* allocPtr(int size)
 		{
 			assert(mPoolThread == std::this_thread::get_id() && "error: allocPtr must call at pool thread!");

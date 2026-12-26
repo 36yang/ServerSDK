@@ -662,15 +662,18 @@ namespace JXNet
             return;
         }
 
-        auto itr = mConnectedUdpClient.find(peer);
-        if (itr == mConnectedUdpClient.end()) {
+        std::uint32_t* slotPtr = _find_connected_slot(peer);
+        if (slotPtr == nullptr) {
             //未知地址，不是握手也不是已连接用户，丢弃
             mNetThreadMemPoolMgr->freePtr(data);
             return;
         }
 
-        UdpClient& client = itr->second;
+        std::uint32_t slotIndex = *slotPtr;
+        UdpClientSlot& slot = mClientSlots[slotIndex];
+        UdpClient& client = slot.client;
         client.timeoutTime = _now_ms() + CONNECTED_IDLE_TIMEOUT_MS;
+        UdpClientHandle clientHandle = ((UdpClientHandle)slot.generation << 32) | slotIndex;
 
         if (channel == RELIABLE_CHANNEL) {
             if (nread > KCP_OUT_HEADER_SIZE) {
@@ -678,13 +681,13 @@ namespace JXNet
                 ikcp_input(client.kcp, data + KCP_OUT_HEADER_SIZE, (long)(nread - KCP_OUT_HEADER_SIZE));
             }
             mNetThreadMemPoolMgr->freePtr(data);
-            _drain_kcp_recv(client, peer);
+            _drain_kcp_recv(client, peer, clientHandle);
         }
         else if (channel == UN_RELIABLE_CHANNEL) {
             if (nread > KCP_OUT_HEADER_SIZE) {
                 //不可靠信道直接投递给主线程，内存所有权移交
                 _push_receive_package(data, (unsigned int)nread, data + KCP_OUT_HEADER_SIZE
-                    , (unsigned int)(nread - KCP_OUT_HEADER_SIZE), peer);
+                    , (unsigned int)(nread - KCP_OUT_HEADER_SIZE), peer, clientHandle);
             }
             else {
                 mNetThreadMemPoolMgr->freePtr(data);
@@ -694,6 +697,137 @@ namespace JXNet
             printf("error udp recv channel :%d\n", channel);
             mNetThreadMemPoolMgr->freePtr(data);
         }
+    }
+
+
+    bool ServerNetAppManager::_make_ipv4_key(const PeerAddr& peer, std::uint64_t& key)
+    {
+        if (peer.family != AF_INET)
+            return false;
+        key = ((std::uint64_t)(std::uint32_t)peer.addr.v4.sin_addr.s_addr << 16)
+            | (std::uint16_t)peer.addr.v4.sin_port;
+        return true;
+    }
+
+
+    std::uint32_t ServerNetAppManager::_alloc_client_slot()
+    {
+        std::uint32_t slotIndex;
+        if (!mFreeClientSlots.empty()) {
+            slotIndex = mFreeClientSlots.back();
+            mFreeClientSlots.pop_back();
+        }
+        else {
+            slotIndex = (std::uint32_t)mClientSlots.size();
+            mClientSlots.emplace_back();
+        }
+
+        UdpClientSlot& slot = mClientSlots[slotIndex];
+        slot.client = UdpClient();
+        slot.inUse = true;
+        slot.generation++;
+        if (slot.generation == 0)
+            slot.generation = 1;  //跳过0，句柄0保留为无效值
+        return slotIndex;
+    }
+
+
+    void ServerNetAppManager::_free_client_slot(std::uint32_t slotIndex)
+    {
+        if (slotIndex >= mClientSlots.size())
+            return;
+        UdpClientSlot& slot = mClientSlots[slotIndex];
+        if (!slot.inUse)
+            return;
+        slot.inUse = false;
+        mFreeClientSlots.push_back(slotIndex);
+    }
+
+
+    UdpClient* ServerNetAppManager::_get_slot_client(std::uint32_t slotIndex)
+    {
+        if (slotIndex >= mClientSlots.size() || !mClientSlots[slotIndex].inUse)
+            return nullptr;
+        return &mClientSlots[slotIndex].client;
+    }
+
+
+    UdpClient* ServerNetAppManager::_get_client_by_handle(UdpClientHandle handle)
+    {
+        if (handle == 0)
+            return nullptr;
+        std::uint32_t slotIndex = (std::uint32_t)(handle & 0xFFFFFFFFULL);
+        std::uint32_t generation = (std::uint32_t)(handle >> 32);
+        if (slotIndex >= mClientSlots.size())
+            return nullptr;
+        UdpClientSlot& slot = mClientSlots[slotIndex];
+        if (!slot.inUse || slot.generation != generation)
+            return nullptr;
+        return &slot.client;
+    }
+
+
+    std::uint32_t* ServerNetAppManager::_find_pending_slot(const PeerAddr& peer)
+    {
+        std::uint64_t key;
+        if (_make_ipv4_key(peer, key)) {
+            auto itr = mPendingAddrV4.find(key);
+            return itr == mPendingAddrV4.end() ? nullptr : &itr->second;
+        }
+        auto itr = mPendingAddrV6.find(peer);
+        return itr == mPendingAddrV6.end() ? nullptr : &itr->second;
+    }
+
+
+    std::uint32_t* ServerNetAppManager::_find_connected_slot(const PeerAddr& peer)
+    {
+        std::uint64_t key;
+        if (_make_ipv4_key(peer, key)) {
+            auto itr = mConnectedAddrV4.find(key);
+            return itr == mConnectedAddrV4.end() ? nullptr : &itr->second;
+        }
+        auto itr = mConnectedAddrV6.find(peer);
+        return itr == mConnectedAddrV6.end() ? nullptr : &itr->second;
+    }
+
+
+    void ServerNetAppManager::_add_pending_slot(const PeerAddr& peer, std::uint32_t slotIndex)
+    {
+        std::uint64_t key;
+        if (_make_ipv4_key(peer, key))
+            mPendingAddrV4[key] = slotIndex;
+        else
+            mPendingAddrV6[peer] = slotIndex;
+    }
+
+
+    void ServerNetAppManager::_erase_pending_slot(const PeerAddr& peer)
+    {
+        std::uint64_t key;
+        if (_make_ipv4_key(peer, key))
+            mPendingAddrV4.erase(key);
+        else
+            mPendingAddrV6.erase(peer);
+    }
+
+
+    void ServerNetAppManager::_add_connected_slot(const PeerAddr& peer, std::uint32_t slotIndex)
+    {
+        std::uint64_t key;
+        if (_make_ipv4_key(peer, key))
+            mConnectedAddrV4[key] = slotIndex;
+        else
+            mConnectedAddrV6[peer] = slotIndex;
+    }
+
+
+    void ServerNetAppManager::_erase_connected_slot(const PeerAddr& peer)
+    {
+        std::uint64_t key;
+        if (_make_ipv4_key(peer, key))
+            mConnectedAddrV4.erase(key);
+        else
+            mConnectedAddrV6.erase(peer);
     }
 
 
@@ -709,44 +843,44 @@ namespace JXNet
 
         if (msgId == MessageId::MSG_C2S_UdpConnect) {
             //已经正式连接过，直接回成功并把conv下发，客户端掉线重连/服务端未重启时可自愈
-            auto connected = mConnectedUdpClient.find(peer);
-            if (connected != mConnectedUdpClient.end()) {
-                connected->second.timeoutTime = _now_ms() + CONNECTED_IDLE_TIMEOUT_MS;
+            if (std::uint32_t* connectedSlot = _find_connected_slot(peer)) {
+                UdpClient& connected = mClientSlots[*connectedSlot].client;
+                connected.timeoutTime = _now_ms() + CONNECTED_IDLE_TIMEOUT_MS;
                 _send_handshake_reply(peer, (std::uint16_t)MessageId::MSG_S2C_UdpConnectSuccess, hs->seq
-                    , connected->second.conv, UdpConnectResult::OK, connected->second.session);
+                    , connected.conv, UdpConnectResult::OK, connected.session);
                 return;
             }
 
             //同一地址重复请求（客户端重试、丢包），幂等返回同一个session，只刷新有效期
-            auto pending = mToConnectUdpClient.find(peer);
-            if (pending != mToConnectUdpClient.end()) {
-                pending->second.timeoutTime = _now_ms() + PENDING_CONNECT_TIMEOUT_MS;
+            if (std::uint32_t* pendingSlot = _find_pending_slot(peer)) {
+                UdpClient& pending = mClientSlots[*pendingSlot].client;
+                pending.timeoutTime = _now_ms() + PENDING_CONNECT_TIMEOUT_MS;
                 _send_handshake_reply(peer, (std::uint16_t)MessageId::MSG_S2C_UdpConnect, hs->seq
-                    , pending->second.conv, UdpConnectResult::OK, pending->second.session);
+                    , pending.conv, UdpConnectResult::OK, pending.session);
                 return;
             }
 
-            if (mToConnectUdpClient.size() >= MAX_PENDING_CONNECT_CLIENT) {
+            if (mPendingAddrV4.size() + mPendingAddrV6.size() >= MAX_PENDING_CONNECT_CLIENT) {
                 _send_handshake_reply(peer, (std::uint16_t)MessageId::MSG_S2C_UdpConnect, hs->seq
-                    , 0, UdpConnectResult::SERVER_BUSY, std::string());
+                    , 0, UdpConnectResult::SERVER_BUSY, "");
                 return;
             }
 
-            UdpClient newClient;
+            std::uint32_t slotIndex = _alloc_client_slot();
+            UdpClient& newClient = mClientSlots[slotIndex].client;
             newClient.clientAddr = peer;
             newClient.clinetState = (int)UdpClientState::PENDING;
             //session生成后查重，避免覆盖mSessionToAddr里已有记录
             do {
-                newClient.session = _generate_session();
-            } while (mSessionToAddr.find(newClient.session) != mSessionToAddr.end());
+                std::string generated = _generate_session();
+                memcpy(newClient.session, generated.data(), SESSION_STRING_LEN);
+                newClient.session[SESSION_STRING_LEN] = '\0';
+            } while (mSessionToAddr.find(std::string(newClient.session)) != mSessionToAddr.end());
             newClient.conv = _generate_conv();
             newClient.timeoutTime = _now_ms() + PENDING_CONNECT_TIMEOUT_MS;
 
-            //kcp 的 user 保存对端地址给 output 回包用，必须堆分配
-            UdpKcpContext* kcpCtx = new UdpKcpContext();
-            kcpCtx->addr = peer;
-            newClient.clientData = kcpCtx;
-            newClient.kcp = ikcp_create(newClient.conv, kcpCtx);
+            //kcp user直接指向稳定的槽位内客户端对象，不再额外堆分配UdpKcpContext
+            newClient.kcp = ikcp_create(newClient.conv, &newClient);
             newClient.kcp->output = &ServerNetAppManager::_kcp_output_cb;
             //flush直接从发送块池申请输出缓冲，输出回调不再分配和拷贝
             newClient.kcp->output_alloc = &ServerNetAppManager::_kcp_output_buffer_alloc;
@@ -754,13 +888,13 @@ namespace JXNet
             ikcp_wndsize(newClient.kcp, 128, 128);
             ikcp_setmtu(newClient.kcp, KCP_UDP_MTU);
 
-            mSessionToAddr[newClient.session] = peer;
-            mToConnectUdpClient.emplace(peer, newClient);
+            mSessionToAddr[std::string(newClient.session)] = peer;
+            _add_pending_slot(peer, slotIndex);
 
             char addrText[64] = { 0 };
             peer_to_string(peer, addrText, sizeof(addrText));
             printf("[UDP] pending connect from %s, session=%s conv=%u\n"
-                , addrText, newClient.session.c_str(), newClient.conv);
+                , addrText, newClient.session, newClient.conv);
 
             _send_handshake_reply(peer, (std::uint16_t)MessageId::MSG_S2C_UdpConnect, hs->seq
                 , newClient.conv, UdpConnectResult::OK, newClient.session);
@@ -773,42 +907,50 @@ namespace JXNet
             auto sessionItr = mSessionToAddr.find(session);
             if (sessionItr == mSessionToAddr.end()) {
                 _send_handshake_reply(peer, (std::uint16_t)MessageId::MSG_S2C_UdpConnectSuccess, hs->seq
-                    , 0, UdpConnectResult::SESSION_INVALID, std::string());
+                    , 0, UdpConnectResult::SESSION_INVALID, "");
                 return;
             }
 
-            auto pending = mToConnectUdpClient.find(sessionItr->second);
-            if (pending == mToConnectUdpClient.end()) {
+            std::uint32_t* pendingSlot = _find_pending_slot(sessionItr->second);
+            if (pendingSlot == nullptr) {
                 mSessionToAddr.erase(sessionItr);
                 _send_handshake_reply(peer, (std::uint16_t)MessageId::MSG_S2C_UdpConnectSuccess, hs->seq
-                    , 0, UdpConnectResult::SESSION_INVALID, std::string());
+                    , 0, UdpConnectResult::SESSION_INVALID, "");
                 return;
             }
 
+            std::uint32_t slotIndex = *pendingSlot;
+            UdpClient& pending = mClientSlots[slotIndex].client;
             //严格校验 IP+端口，防止别人抢注session
-            if (!PeerAddrEqual()(pending->second.clientAddr, peer)) {
+            if (!PeerAddrEqual()(pending.clientAddr, peer)) {
                 printf("[UDP] session %s addr mismatch, drop\n", session.c_str());
                 _send_handshake_reply(peer, (std::uint16_t)MessageId::MSG_S2C_UdpConnectSuccess, hs->seq
-                    , 0, UdpConnectResult::ADDR_MISMATCH, std::string());
+                    , 0, UdpConnectResult::ADDR_MISMATCH, "");
                 return;
             }
 
-            //正式接入：把待连接里的kcp整体搬到已连接表，不能重建，否则conv和收发窗口都作废
-            UdpClient connectedClient = pending->second;
-            connectedClient.clinetState = (int)UdpClientState::CONNECTED;
-            connectedClient.timeoutTime = _now_ms() + CONNECTED_IDLE_TIMEOUT_MS;
+            //正式接入：槽位原地改状态，kcp/user指针/窗口全部保留，不搬移不重建
+            PeerAddr pendingAddr = sessionItr->second;
+            pending.clinetState = (int)UdpClientState::CONNECTED;
+            pending.timeoutTime = _now_ms() + CONNECTED_IDLE_TIMEOUT_MS;
 
-            mToConnectUdpClient.erase(pending);
             mSessionToAddr.erase(sessionItr);
-            mConnectedUdpClient[peer] = connectedClient;
+            _erase_pending_slot(pendingAddr);
+            _add_connected_slot(peer, slotIndex);
+
+            size_t online = 0;
+            for (size_t i = 0; i < mClientSlots.size(); i++) {
+                if (mClientSlots[i].inUse && mClientSlots[i].client.clinetState == (int)UdpClientState::CONNECTED)
+                    online++;
+            }
 
             char addrText[64] = { 0 };
             peer_to_string(peer, addrText, sizeof(addrText));
             printf("[UDP] client connected %s, session=%s conv=%u, online=%zu\n"
-                , addrText, connectedClient.session.c_str(), connectedClient.conv, mConnectedUdpClient.size());
+                , addrText, pending.session, pending.conv, online);
 
             _send_handshake_reply(peer, (std::uint16_t)MessageId::MSG_S2C_UdpConnectSuccess, hs->seq
-                , connectedClient.conv, UdpConnectResult::OK, connectedClient.session);
+                , pending.conv, UdpConnectResult::OK, pending.session);
             return;
         }
 
@@ -817,7 +959,7 @@ namespace JXNet
 
 
     void ServerNetAppManager::_send_handshake_reply(const PeerAddr& peer, std::uint16_t msgId, std::uint32_t seq
-        , std::uint32_t conv, UdpConnectResult result, const std::string& session)
+        , std::uint32_t conv, UdpConnectResult result, const char* session)
     {
         UdpSendBlock* block = alloc_udp_send_block();
         block->data[0] = (char)HANDSHAKE_CHANNEL;
@@ -828,8 +970,12 @@ namespace JXNet
         hs->seq = seq;
         hs->conv = conv;
         hs->result = (std::uint8_t)result;
-        if (!session.empty())
-            memcpy(hs->session, session.data(), session.size() > SESSION_STRING_LEN ? SESSION_STRING_LEN : session.size());
+        if (session != nullptr && session[0] != '\0') {
+            size_t sessionLen = strlen(session);
+            if (sessionLen > SESSION_STRING_LEN)
+                sessionLen = SESSION_STRING_LEN;
+            memcpy(hs->session, session, sessionLen);
+        }
 
         send_udp_block(&m_udp_socket, peer, block, (int)HANDSHAKE_PACKET_SIZE);
     }
@@ -850,7 +996,7 @@ namespace JXNet
     {
         assert(mainThreadId == std::this_thread::get_id() && "error: alloc_reliable_send_buffer(), only can call in main thread!");
 
-        if (len == 0 || len > (unsigned int)(MemPoolSize - sizeof(MemDataObjPool)) || mMainThreadMemPoolMgr == nullptr)
+        if (len == 0 || len + PTR_HEAD_SIZE + 8 > (unsigned int)(MemPoolSize - sizeof(MemDataObjPool)) || mMainThreadMemPoolMgr == nullptr)
             return nullptr;
 
         //主线程池直接申请业务体缓冲，调用方写入后帧尾统一提交，省掉调用方数据到池缓冲的拷贝
@@ -860,6 +1006,24 @@ namespace JXNet
         WriteRequest& wr = mToSendPackageQueue.back();
         wr.kind = WriteRequest::Kind::UDP_RELIABLE;
         wr.peerAddr = dstAddr;
+        wr.clientHandle = 0;
+        return pBuf;
+    }
+
+
+    char* ServerNetAppManager::alloc_reliable_send_buffer(UdpClientHandle clientHandle, unsigned int len)
+    {
+        assert(mainThreadId == std::this_thread::get_id() && "error: alloc_reliable_send_buffer(handle), only can call in main thread!");
+
+        if (clientHandle == 0 || len == 0 || len + PTR_HEAD_SIZE + 8 > (unsigned int)(MemPoolSize - sizeof(MemDataObjPool)) || mMainThreadMemPoolMgr == nullptr)
+            return nullptr;
+
+        char* pBuf = mMainThreadMemPoolMgr->allocPtr((int)len);
+
+        mToSendPackageQueue.emplace_back(pBuf, (int)len, true);
+        WriteRequest& wr = mToSendPackageQueue.back();
+        wr.kind = WriteRequest::Kind::UDP_RELIABLE;
+        wr.clientHandle = clientHandle;
         return pBuf;
     }
 
@@ -879,6 +1043,25 @@ namespace JXNet
         WriteRequest& wr = mToSendPackageQueue.back();
         wr.kind = WriteRequest::Kind::UDP_UNRELIABLE;
         wr.peerAddr = dstAddr;
+        wr.clientHandle = 0;
+        return pBuf + KCP_OUT_HEADER_SIZE;
+    }
+
+
+    char* ServerNetAppManager::alloc_unreliable_send_buffer(UdpClientHandle clientHandle, unsigned int len)
+    {
+        assert(mainThreadId == std::this_thread::get_id() && "error: alloc_unreliable_send_buffer(handle), only can call in main thread!");
+
+        if (clientHandle == 0 || len == 0 || len + KCP_OUT_HEADER_SIZE > MAX_PACKET_SIZE || mMainThreadMemPoolMgr == nullptr)
+            return nullptr;
+
+        char* pBuf = mMainThreadMemPoolMgr->allocPtr((int)(len + KCP_OUT_HEADER_SIZE));
+        pBuf[0] = (char)UN_RELIABLE_CHANNEL;
+
+        mToSendPackageQueue.emplace_back(pBuf, (int)(len + KCP_OUT_HEADER_SIZE), true);
+        WriteRequest& wr = mToSendPackageQueue.back();
+        wr.kind = WriteRequest::Kind::UDP_UNRELIABLE;
+        wr.clientHandle = clientHandle;
         return pBuf + KCP_OUT_HEADER_SIZE;
     }
 
@@ -948,40 +1131,70 @@ namespace JXNet
         }
 
         mNetDrainingSendQueue = true;
+        mPendingFlushClients.clear();
         for (size_t i = 0; i < mNetInFlightRequests.size(); i++) {
             WriteRequest& wr = mNetInFlightRequests[i];
             if (wr.pBuf == nullptr || wr.bufLen <= 0)
                 continue;
 
             if (wr.kind == WriteRequest::Kind::UDP_RELIABLE) {
-                auto itr = mConnectedUdpClient.find(wr.peerAddr);
-                if (itr == mConnectedUdpClient.end() || itr->second.kcp == nullptr) {
+                UdpClient* client = nullptr;
+                if (wr.clientHandle != 0) {
+                    //按句柄直接定位槽位，无需地址哈希查表
+                    client = _get_client_by_handle(wr.clientHandle);
+                    if (client != nullptr && client->clinetState != (int)UdpClientState::CONNECTED)
+                        client = nullptr;
+                }
+                else {
+                    if (std::uint32_t* slotPtr = _find_connected_slot(wr.peerAddr))
+                        client = &mClientSlots[*slotPtr].client;
+                }
+
+                if (client == nullptr || client->kcp == nullptr) {
                     _return_main_send_buffer(wr.pBuf);
                     wr.pBuf = nullptr;
                     continue;
                 }
 
-                int r = ikcp_send(itr->second.kcp, wr.pBuf, wr.bufLen);
-                if (r < 0)
+                int r = ikcp_send(client->kcp, wr.pBuf, wr.bufLen);
+                if (r < 0) {
                     std::fprintf(stderr, "[UDP] ikcp_send failed: %d len=%d\n", r, wr.bufLen);
-                else
-                    ikcp_flush(itr->second.kcp);
+                }
+                else if (!client->needFlush) {
+                    //同批发往同一客户端的消息只标记一次，批处理后统一flush一次
+                    client->needFlush = true;
+                    mPendingFlushClients.push_back(client);
+                }
 
                 //ikcp_send已同步拷贝进kcp分片，主线程缓冲可立即归还
                 _return_main_send_buffer(wr.pBuf);
                 wr.pBuf = nullptr;
             }
             else if (wr.kind == WriteRequest::Kind::UDP_UNRELIABLE) {
-                if (wr.peerAddr.family != AF_INET && wr.peerAddr.family != AF_INET6) {
+                PeerAddr targetAddr{};
+                bool hasTarget = false;
+                if (wr.clientHandle != 0) {
+                    UdpClient* client = _get_client_by_handle(wr.clientHandle);
+                    if (client != nullptr) {
+                        targetAddr = client->clientAddr;
+                        hasTarget = true;
+                    }
+                }
+                else {
+                    targetAddr = wr.peerAddr;
+                    hasTarget = (targetAddr.family == AF_INET || targetAddr.family == AF_INET6);
+                }
+
+                if (!hasTarget) {
                     _return_main_send_buffer(wr.pBuf);
                     wr.pBuf = nullptr;
                     continue;
                 }
 
                 uv_buf_t buf = uv_buf_init(wr.pBuf, (unsigned int)wr.bufLen);
-                const sockaddr* target = (wr.peerAddr.family == AF_INET)
-                    ? reinterpret_cast<const sockaddr*>(&wr.peerAddr.addr.v4)
-                    : reinterpret_cast<const sockaddr*>(&wr.peerAddr.addr.v6);
+                const sockaddr* target = (targetAddr.family == AF_INET)
+                    ? reinterpret_cast<const sockaddr*>(&targetAddr.addr.v4)
+                    : reinterpret_cast<const sockaddr*>(&targetAddr.addr.v6);
 
                 ++mNetPendingUdpSends;
                 int r = uv_udp_send(&wr.udpReq, &m_udp_socket, &buf, 1, target, _on_udp_send_req_done);
@@ -998,6 +1211,15 @@ namespace JXNet
                 wr.pBuf = nullptr;
             }
         }
+        //整批可靠消息都ikcp_send完之后，每个受影响客户端只flush一次
+        for (size_t i = 0; i < mPendingFlushClients.size(); i++) {
+            UdpClient* client = mPendingFlushClients[i];
+            client->needFlush = false;
+            if (client->kcp != nullptr)
+                ikcp_flush(client->kcp);
+        }
+        mPendingFlushClients.clear();
+
         mNetDrainingSendQueue = false;
 
         //全部是可靠包或发送失败时没有在途请求，直接清空以便下次复用
@@ -1007,18 +1229,19 @@ namespace JXNet
 
 
     void ServerNetAppManager::_push_receive_package(char* poolPtr, unsigned int bufLen, const char* dataStart
-        , unsigned int dataLen, const PeerAddr& peer)
+        , unsigned int dataLen, const PeerAddr& peer, UdpClientHandle clientHandle)
     {
         NetPackage package(poolPtr, bufLen, dataStart, dataLen);
         package.peerAddr = peer;
         package.bHasPeer = true;
+        package.clientHandle = clientHandle;
 
         std::lock_guard<std::mutex> lock(mRecvQueueMutex);
         mNetReceivePackageQueue.emplace_back(package);
     }
 
 
-    void ServerNetAppManager::_drain_kcp_recv(UdpClient& client, const PeerAddr& peer)
+    void ServerNetAppManager::_drain_kcp_recv(UdpClient& client, const PeerAddr& peer, UdpClientHandle clientHandle)
     {
         while (true) {
             int size = ikcp_peeksize(client.kcp);
@@ -1032,7 +1255,7 @@ namespace JXNet
                 break;
             }
 
-            _push_receive_package(recvBuf, (unsigned int)size, recvBuf, (unsigned int)readLen, peer);
+            _push_receive_package(recvBuf, (unsigned int)size, recvBuf, (unsigned int)readLen, peer, clientHandle);
         }
     }
 
@@ -1043,10 +1266,6 @@ namespace JXNet
             ikcp_release(client.kcp);
             client.kcp = nullptr;
         }
-        if (client.clientData != nullptr) {
-            delete reinterpret_cast<UdpKcpContext*>(client.clientData);
-            client.clientData = nullptr;
-        }
     }
 
 
@@ -1054,29 +1273,34 @@ namespace JXNet
     {
         const std::int64_t now = _now_ms();
 
-        //待连接会话过期
-        for (auto itr = mToConnectUdpClient.begin(); itr != mToConnectUdpClient.end(); ) {
-            if (now >= itr->second.timeoutTime) {
-                printf("[UDP] pending connect expired, session=%s\n", itr->second.session.c_str());
-                mSessionToAddr.erase(itr->second.session);
-                _release_udp_client(itr->second);
-                itr = mToConnectUdpClient.erase(itr);
-            }
-            else {
-                ++itr;
-            }
-        }
+        size_t connectedCount = 0;
+        for (size_t i = 0; i < mClientSlots.size(); i++) {
+            UdpClientSlot& slot = mClientSlots[i];
+            if (!slot.inUse)
+                continue;
 
-        //已连接用户空闲超时踢出
-        for (auto itr = mConnectedUdpClient.begin(); itr != mConnectedUdpClient.end(); ) {
-            if (now >= itr->second.timeoutTime) {
-                printf("[UDP] client timeout, session=%s, online=%zu\n"
-                    , itr->second.session.c_str(), mConnectedUdpClient.size() - 1);
-                _release_udp_client(itr->second);
-                itr = mConnectedUdpClient.erase(itr);
+            UdpClient& client = slot.client;
+            if (client.clinetState == (int)UdpClientState::CONNECTED)
+                connectedCount++;
+
+            if (now < client.timeoutTime)
+                continue;
+
+            if (client.clinetState == (int)UdpClientState::PENDING) {
+                printf("[UDP] pending connect expired, session=%s\n", client.session);
+                mSessionToAddr.erase(std::string(client.session));
+                _erase_pending_slot(client.clientAddr);
+                _release_udp_client(client);
+                _free_client_slot((std::uint32_t)i);
             }
-            else {
-                ++itr;
+            else if (client.clinetState == (int)UdpClientState::CONNECTED) {
+                printf("[UDP] client timeout, session=%s, online=%zu\n"
+                    , client.session, connectedCount > 0 ? connectedCount - 1 : 0);
+                _erase_connected_slot(client.clientAddr);
+                _release_udp_client(client);
+                _free_client_slot((std::uint32_t)i);
+                if (connectedCount > 0)
+                    connectedCount--;
             }
         }
     }
@@ -1108,11 +1332,12 @@ namespace JXNet
         mNetThreadMemPoolMgr->recycleIdlePools();
 
         //kcp 收发驱动
-        for (auto itr = mConnectedUdpClient.begin(); itr != mConnectedUdpClient.end(); ++itr) {
-            if (itr->second.kcp == nullptr)
+        for (size_t i = 0; i < mClientSlots.size(); i++) {
+            UdpClientSlot& slot = mClientSlots[i];
+            if (!slot.inUse || slot.client.clinetState != (int)UdpClientState::CONNECTED || slot.client.kcp == nullptr)
                 continue;
-            ikcp_update(itr->second.kcp, (IUINT32)now);
-            ikcp_flush(itr->second.kcp);
+            ikcp_update(slot.client.kcp, (IUINT32)now);
+            ikcp_flush(slot.client.kcp);
         }
 
         _sweep_timeout();
@@ -1166,12 +1391,12 @@ namespace JXNet
             return -1;
 
         //buf来自_kcp_output_buffer_alloc返回的UdpSendBlock内部，直接还原成发送块，零拷贝发送
-        UdpKcpContext* kcpCtx = reinterpret_cast<UdpKcpContext*>(user);
+        UdpClient* client = reinterpret_cast<UdpClient*>(user);
         ServerNetAppManager* mgr = getInstance();
         UdpSendBlock* block = reinterpret_cast<UdpSendBlock*>(
             const_cast<char*>(buf) - KCP_OUT_HEADER_SIZE - offsetof(UdpSendBlock, data));
 
-        send_udp_block(&mgr->m_udp_socket, kcpCtx->addr, block, len + KCP_OUT_HEADER_SIZE);
+        send_udp_block(&mgr->m_udp_socket, client->clientAddr, block, len + KCP_OUT_HEADER_SIZE);
         return 0;
     }
 
@@ -1316,17 +1541,20 @@ namespace JXNet
 
         uv_timer_stop(&m_tick_timer);
 
-        //释放所有连接与待连接的kcp
-        for (auto itr = mToConnectUdpClient.begin(); itr != mToConnectUdpClient.end(); ++itr) {
-            _release_udp_client(itr->second);
+        //释放所有连接与待连接的kcp及槽位
+        for (size_t i = 0; i < mClientSlots.size(); i++) {
+            if (!mClientSlots[i].inUse)
+                continue;
+            _release_udp_client(mClientSlots[i].client);
+            mClientSlots[i].inUse = false;
         }
-        mToConnectUdpClient.clear();
+        mClientSlots.clear();
+        mFreeClientSlots.clear();
+        mPendingAddrV4.clear();
+        mPendingAddrV6.clear();
+        mConnectedAddrV4.clear();
+        mConnectedAddrV6.clear();
         mSessionToAddr.clear();
-
-        for (auto itr = mConnectedUdpClient.begin(); itr != mConnectedUdpClient.end(); ++itr) {
-            _release_udp_client(itr->second);
-        }
-        mConnectedUdpClient.clear();
 
         //所有kcp已释放，清空segment内存池和udp发送块空闲表
         kcp_pool_clear();
