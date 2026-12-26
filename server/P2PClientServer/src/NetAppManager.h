@@ -16,6 +16,7 @@
 #include <vector>
 #include <cstdint>
 #include <atomic>
+#include <condition_variable>
 
 #include <kcp/ikcp.h>
 #include "readerwriterqueue/readerwriterqueue.h"
@@ -378,6 +379,8 @@ namespace JXNet
 		void drain_kcp_recv();
 		//kcp底层发包回调
 		static int _kcp_output_cb(const char* buf, int len, ikcpcb* kcp, void* user);
+		//通知start()网络线程初始化已完成
+		void _notify_net_thread_init(bool ok);
 
 
 	protected:
@@ -389,8 +392,11 @@ namespace JXNet
 		static NetAppManager* mInstance;
 
 		std::thread* mNetThread = nullptr;
-		//网络线程uv_async_init完成后置true，主线程据此判断能否安全调用uv_async_send
-		std::atomic<bool> mAsyncReady{ false };
+		//start()等待网络线程完成一次初始化，之后主线程可安全调用uv_async_send
+		std::mutex mInitMutex;
+		std::condition_variable mInitCv;
+		bool mNetThreadInited = false;
+		bool mNetThreadInitOk = false;
 	
 
 		//主线程发送数据的内存池，发送数据写入的内存从这申请，内存池队列，必须从网络线程初始化和入队

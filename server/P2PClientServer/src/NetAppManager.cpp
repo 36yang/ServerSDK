@@ -233,11 +233,12 @@ namespace JXNet
         r = uv_async_init(loop, &m_async, on_async_cmd);
         if (r != 0) {
             std::fprintf(stderr, "[client] uv_async_init failed: %s\n", uv_strerror(r));
+            _notify_net_thread_init(false);
+            return;
         }
 
-        //async 句柄已就绪，主线程可以安全唤醒网络线程了；顺手排空启动前已投递的命令
-        mAsyncReady.store(true);
-        _on_async_cmd(&m_async);
+        //所有handle和uv_async都已初始化，通知start()返回，之后主线程可直接uv_async_send
+        _notify_net_thread_init(true);
 
         //会阻塞进入网络事件循环，不占用cpu，内核事件驱动
         r = uv_run(loop, UV_RUN_DEFAULT);    //UV_RUN_ONCE  UV_RUN_NOWAIT
@@ -267,12 +268,34 @@ namespace JXNet
         //接收缓冲按需分配：池空时先走非池malloc，用完由主线程入池复用，不再批量预填充
         if (!mNetThread)
         {
+            {
+                std::lock_guard<std::mutex> lk(mInitMutex);
+                mNetThreadInited = false;
+                mNetThreadInitOk = false;
+            }
             mNetThread = new std::thread(std::bind(&NetAppManager::net_thread_loop, this, std::placeholders::_1), this);
+
+            //只在这里等待一次网络线程初始化完成，之后主线程可直接uv_async_send唤醒
+            std::unique_lock<std::mutex> lk(mInitMutex);
+            mInitCv.wait(lk, [this] { return mNetThreadInited; });
+            if (!mNetThreadInitOk)
+                return false;
         }
 
         JXEngine::TaskManager::getInstance()->addTaskFunction(this, &NetAppManager::update);
 
         return true;
+    }
+
+
+    void NetAppManager::_notify_net_thread_init(bool ok)
+    {
+        {
+            std::lock_guard<std::mutex> lk(mInitMutex);
+            mNetThreadInitOk = ok;
+            mNetThreadInited = true;
+        }
+        mInitCv.notify_one();
     }
 
 
@@ -980,10 +1003,8 @@ namespace JXNet
             return;
 
         mSendCmdQueue.enqueue(&packet->cmd);
-        if (mAsyncReady.load()) {
-            int r = uv_async_send(&m_async);
-            assert(r == 0);
-        }
+        int r = uv_async_send(&m_async);
+        assert(r == 0);
     }
 
 
@@ -1133,12 +1154,8 @@ namespace JXNet
         cmd->cmdId = MainCommandID::CMD_UDP_CONNECT;
         mSendCmdQueue.enqueue(cmd);
 
-        //命令已入队，uv_async就绪才唤醒；未就绪时网络线程启动后会主动排空一次命令队列
-        if (mAsyncReady.load())
-        {
-            int r = uv_async_send(&m_async);
-            assert(r == 0);
-        }
+        int r = uv_async_send(&m_async);
+        assert(r == 0);
     }
 
     void NetAppManager::disconnect()
@@ -1148,11 +1165,8 @@ namespace JXNet
         cmd->cmdId = MainCommandID::CMD_UDP_DISCONNECT;
         mSendCmdQueue.enqueue(cmd);
 
-        if (mAsyncReady.load())
-        {
-            int r = uv_async_send(&m_async);
-            assert(r == 0);
-        }
+        int r = uv_async_send(&m_async);
+        assert(r == 0);
     }
 
     void NetAppManager::_on_udp_connect()
