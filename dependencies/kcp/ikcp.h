@@ -348,6 +348,10 @@ struct IKCPCB
 	void *congest;
 	int logmask;
 	int (*output)(const char *buf, int len, struct IKCPCB *kcp, void *user);
+	// 可选：自定义输出缓冲。flush 按需调用它申请一块至少 size 字节的缓冲，组装完直接交给
+	// output，由 output 负责发送和回收；返回 NULL 时按发送失败处理。
+	// 为 NULL 时保持原有行为，使用内部 kcp->buffer 组装再拷贝给 output。
+	char* (*output_alloc)(int size, struct IKCPCB *kcp, void *user);
 	void (*writelog)(const char *log, struct IKCPCB *kcp, void *user);
 };
 

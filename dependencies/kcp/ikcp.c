@@ -290,6 +290,7 @@ ikcpcb* ikcp_create(IUINT32 conv, void *user)
 	kcp->xmit = 0;
 	kcp->dead_link = IKCP_DEADLINK;
 	kcp->output = NULL;
+	kcp->output_alloc = NULL;
 	kcp->ccops = NULL;
 	kcp->congest = NULL;
 	kcp->writelog = NULL;
@@ -974,8 +975,9 @@ static int ikcp_wnd_unused(const ikcpcb *kcp)
 void ikcp_flush(ikcpcb *kcp)
 {
 	IUINT32 current = kcp->current;
-	char *buffer = kcp->buffer;
-	char *ptr = buffer;
+	char *buffer = NULL;
+	char *ptr = NULL;
+	int external_buffer = (kcp->output_alloc != NULL);
 	int count, size, i;
 	IUINT32 resent, cwnd;
 	IUINT32 rtomin;
@@ -1000,6 +1002,12 @@ void ikcp_flush(ikcpcb *kcp)
 
 	prior_cwnd = kcp->cwnd;
 
+	// 未提供自定义输出缓冲时沿用内部kcp->buffer；提供时按需申请，避免空flush也分配
+	if (!external_buffer) {
+		buffer = kcp->buffer;
+		ptr = buffer;
+	}
+
 	seg.conv = kcp->conv;
 	seg.cmd = IKCP_CMD_ACK;
 	seg.frg = 0;
@@ -1012,9 +1020,24 @@ void ikcp_flush(ikcpcb *kcp)
 	// flush acknowledges
 	count = kcp->ackcount;
 	for (i = 0; i < count; i++) {
+		if (buffer == NULL) {
+			buffer = kcp->output_alloc((int)kcp->mtu, kcp, kcp->user);
+			if (buffer == NULL) {
+				kcp->ackcount = 0;
+				return;
+			}
+			ptr = buffer;
+		}
 		size = (int)(ptr - buffer);
 		if (size + (int)IKCP_OVERHEAD > (int)kcp->mtu) {
 			ikcp_output(kcp, buffer, size);
+			if (external_buffer) {
+				buffer = kcp->output_alloc((int)kcp->mtu, kcp, kcp->user);
+				if (buffer == NULL) {
+					kcp->ackcount = 0;
+					return;
+				}
+			}
 			ptr = buffer;
 		}
 		ikcp_ack_get(kcp, i, &seg.sn, &seg.ts);
@@ -1048,9 +1071,18 @@ void ikcp_flush(ikcpcb *kcp)
 	// flush window probing commands
 	if (kcp->probe & IKCP_ASK_SEND) {
 		seg.cmd = IKCP_CMD_WASK;
+		if (buffer == NULL) {
+			buffer = kcp->output_alloc((int)kcp->mtu, kcp, kcp->user);
+			if (buffer == NULL) return;
+			ptr = buffer;
+		}
 		size = (int)(ptr - buffer);
 		if (size + (int)IKCP_OVERHEAD > (int)kcp->mtu) {
 			ikcp_output(kcp, buffer, size);
+			if (external_buffer) {
+				buffer = kcp->output_alloc((int)kcp->mtu, kcp, kcp->user);
+				if (buffer == NULL) return;
+			}
 			ptr = buffer;
 		}
 		ptr = ikcp_encode_seg(ptr, &seg);
@@ -1059,9 +1091,18 @@ void ikcp_flush(ikcpcb *kcp)
 	// flush window probing commands
 	if (kcp->probe & IKCP_ASK_TELL) {
 		seg.cmd = IKCP_CMD_WINS;
+		if (buffer == NULL) {
+			buffer = kcp->output_alloc((int)kcp->mtu, kcp, kcp->user);
+			if (buffer == NULL) return;
+			ptr = buffer;
+		}
 		size = (int)(ptr - buffer);
 		if (size + (int)IKCP_OVERHEAD > (int)kcp->mtu) {
 			ikcp_output(kcp, buffer, size);
+			if (external_buffer) {
+				buffer = kcp->output_alloc((int)kcp->mtu, kcp, kcp->user);
+				if (buffer == NULL) return;
+			}
 			ptr = buffer;
 		}
 		ptr = ikcp_encode_seg(ptr, &seg);
@@ -1163,11 +1204,21 @@ void ikcp_flush(ikcpcb *kcp)
 						segment->len, kcp->nsnd_buf, segment->xmit);
 			}
 
+			if (buffer == NULL) {
+				buffer = kcp->output_alloc((int)kcp->mtu, kcp, kcp->user);
+				if (buffer == NULL) return;
+				ptr = buffer;
+			}
+
 			size = (int)(ptr - buffer);
 			need = IKCP_OVERHEAD + segment->len;
 
 			if (size + need > (int)kcp->mtu) {
 				ikcp_output(kcp, buffer, size);
+				if (external_buffer) {
+					buffer = kcp->output_alloc((int)kcp->mtu, kcp, kcp->user);
+					if (buffer == NULL) return;
+				}
 				ptr = buffer;
 			}
 
@@ -1189,9 +1240,11 @@ void ikcp_flush(ikcpcb *kcp)
 	}
 
 	// flash remaining segments
-	size = (int)(ptr - buffer);
-	if (size > 0) {
-		ikcp_output(kcp, buffer, size);
+	if (buffer != NULL) {
+		size = (int)(ptr - buffer);
+		if (size > 0) {
+			ikcp_output(kcp, buffer, size);
+		}
 	}
 
 	// update ssthresh
