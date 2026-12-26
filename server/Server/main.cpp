@@ -353,20 +353,21 @@ int main() {
     std::string databasePath = database_path();
     JXNet::DataManager::getInstance()->start(databasePath);
 
-    JXNet::ServerNetAppManager::getInstance()->start(4, 6);
+    JXNet::ServerNetAppManager::getInstance()->start(3656, 5636);
 
-    JXNet::NetPackage netPackage(JXNet::MessageId::MSG_NONE, nullptr, 0, 0);
+    JXNet::NetPackage netPackage;
     while (true)
     {
         Sleep(1);
-        if (JXNet::ServerNetAppManager::getInstance()->handle_net_package(netPackage))
+        while (JXNet::ServerNetAppManager::getInstance()->handle_net_package(netPackage))
         {
             //解析网络数据包
-            switch (netPackage.pkgId)
+            switch (netPackage.msgId)
             {
-            case (int)JXNet::MessageId::MSG_C2S_UdpConnect:
+            case JXNet::MessageId::MSG_Heartbeat:
 
             default:
+                std::printf("[Server] recv msgId=%d, len=%u\n", (int)netPackage.msgId, (unsigned)netPackage.dataLen);
                 break;
             }
 

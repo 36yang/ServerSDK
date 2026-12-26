@@ -163,7 +163,6 @@
     <ClInclude Include="src\DataManager.h" />
     <ClInclude Include="src\EventManager.h" />
     <ClInclude Include="src\NetPackageMemPoolManager.h" />
-    <ClInclude Include="src\ObjectPoolManager.h" />
     <ClInclude Include="src\ServerNetAppManager.h" />
     <ClInclude Include="src\TaskManager.h" />
     <ClInclude Include="src\User.h" />

@@ -12,6 +12,9 @@
 #include "TaskManager.h"
 
 #include <functional>
+#include <bcrypt.h>
+
+#pragma comment(lib, "bcrypt.lib")
 
 
 
@@ -25,9 +28,6 @@ namespace JXNet
 {
 	ServerNetAppManager* ServerNetAppManager::mInstance = nullptr;
     std::chrono::steady_clock::time_point ServerNetAppManager::serverStartTime;
-    std::int64_t ServerNetAppManager::connectTimeOutTime = 3000000; //us=3s
-
-    int gUniqueId = 1;
 
     //inline bool operator==(const JXNet::PeerAddr& a, const JXNet::PeerAddr& b)
     //{
@@ -49,19 +49,161 @@ namespace JXNet
     //    return false;
     //}
 
-    static void* kcp_malloc_hook(size_t size) {
-        char* p = (char*)malloc(KCP_OUT_HEADER_SIZE + size); 
-        if (p)
+    //kcp segment 定长内存池
+    //kcp 的所有内部申请都会走 ikcp_allocator 注册的钩子：segment之外还有kcpcb/buffer/acklist
+    //按块大小区分：不大于最大分片块（IKCPSEG头 + mss）的统一从定长池分配，更大的回退malloc
+    namespace
+    {
+        const std::uint32_t KCP_ALLOC_MAGIC_POOL = 0x4B43504Cu;    //"KCPL"
+        const std::uint32_t KCP_ALLOC_MAGIC_MALLOC = 0x4B434D4Du;  //"KCPM"
+        struct alignas(16) KcpAllocHeader
         {
-            return p + KCP_OUT_HEADER_SIZE;
+            std::uint32_t magic;
+            std::uint32_t reserved;
+            std::uint64_t reserved2;
+        };
+
+        //kcp mss = mtu - IKCP_OVERHEAD(24)
+        constexpr size_t KCP_OVERHEAD_SIZE = 24;
+        constexpr size_t KCP_SEG_BLOCK_SIZE = sizeof(IKCPSEG) + (KCP_UDP_MTU - KCP_OVERHEAD_SIZE);
+        constexpr size_t KCP_SEG_BLOCK_TOTAL = sizeof(KcpAllocHeader) + KCP_SEG_BLOCK_SIZE;
+        constexpr size_t KCP_SEG_POOL_MAX = 2048;
+
+        //kcp的分配和释放都发生在网络线程，空闲块表只允许网络线程访问
+        std::vector<char*> gKcpSegmentFreeBlocks;
+
+        void* kcp_pool_alloc(size_t size)
+        {
+            if (size > KCP_SEG_BLOCK_SIZE) {
+                //kcp->buffer、扩容后的acklist等大块走系统malloc
+                char* raw = static_cast<char*>(malloc(sizeof(KcpAllocHeader) + size));
+                if (raw == nullptr)
+                    return nullptr;
+                reinterpret_cast<KcpAllocHeader*>(raw)->magic = KCP_ALLOC_MAGIC_MALLOC;
+                return raw + sizeof(KcpAllocHeader);
+            }
+
+            char* raw = nullptr;
+            if (!gKcpSegmentFreeBlocks.empty()) {
+                raw = gKcpSegmentFreeBlocks.back();
+                gKcpSegmentFreeBlocks.pop_back();
+            }
+            else {
+                raw = static_cast<char*>(malloc(KCP_SEG_BLOCK_TOTAL));
+                if (raw == nullptr)
+                    return nullptr;
+            }
+            reinterpret_cast<KcpAllocHeader*>(raw)->magic = KCP_ALLOC_MAGIC_POOL;
+            return raw + sizeof(KcpAllocHeader);
         }
-        return nullptr;
+
+        void kcp_pool_free(void* ptr)
+        {
+            if (ptr == nullptr)
+                return;
+
+            char* raw = static_cast<char*>(ptr) - sizeof(KcpAllocHeader);
+            const std::uint32_t magic = reinterpret_cast<KcpAllocHeader*>(raw)->magic;
+            if (magic == KCP_ALLOC_MAGIC_POOL && gKcpSegmentFreeBlocks.size() < KCP_SEG_POOL_MAX) {
+                gKcpSegmentFreeBlocks.push_back(raw);
+                return;
+            }
+            free(raw);
+        }
+
+        void kcp_pool_clear()
+        {
+            for (size_t i = 0; i < gKcpSegmentFreeBlocks.size(); i++) {
+                free(gKcpSegmentFreeBlocks[i]);
+            }
+            gKcpSegmentFreeBlocks.clear();
+        }
     }
 
-    static void kcp_free_hook(void* p) {
-        if (!p) return;
-        char* realPtr = (char*)p - KCP_OUT_HEADER_SIZE;
-        free(realPtr);
+    //udp发送块：uv_udp_send_t请求和数据同一块分配，block->data[0]固定留给信道头
+    //服务端所有udp发送都在网络线程，空闲块表只允许网络线程访问
+    struct UdpSendBlock
+    {
+        uv_udp_send_t req;
+        char data[MAX_PACKET_SIZE];
+    };
+
+    static const size_t UDP_SEND_BLOCK_POOL_MAX = 1024;
+    static std::vector<UdpSendBlock*> gUdpSendBlockFreeList;
+
+    static UdpSendBlock* alloc_udp_send_block()
+    {
+        if (!gUdpSendBlockFreeList.empty()) {
+            UdpSendBlock* block = gUdpSendBlockFreeList.back();
+            gUdpSendBlockFreeList.pop_back();
+            return block;
+        }
+        return new UdpSendBlock();
+    }
+
+    static void release_udp_send_block(UdpSendBlock* block)
+    {
+        if (block == nullptr)
+            return;
+        if (gUdpSendBlockFreeList.size() < UDP_SEND_BLOCK_POOL_MAX) {
+            gUdpSendBlockFreeList.push_back(block);
+            return;
+        }
+        delete block;
+    }
+
+    static void free_udp_send_block_pool()
+    {
+        for (size_t i = 0; i < gUdpSendBlockFreeList.size(); i++) {
+            delete gUdpSendBlockFreeList[i];
+        }
+        gUdpSendBlockFreeList.clear();
+    }
+
+    static void on_udp_send_block_done(uv_udp_send_t* req, int status)
+    {
+        if (status < 0) {
+            std::fprintf(stderr, "[UDP] send failed: %s\n", uv_strerror(status));
+        }
+        UdpSendBlock* block = reinterpret_cast<UdpSendBlock*>(
+            reinterpret_cast<char*>(req) - offsetof(UdpSendBlock, req));
+        release_udp_send_block(block);
+    }
+
+    //把对端地址格式化成 "ip:port" 便于日志排查
+    static void peer_to_string(const PeerAddr& peer, char* out, size_t outLen)
+    {
+        char ip[INET6_ADDRSTRLEN] = { 0 };
+        int port = 0;
+        if (peer.family == AF_INET) {
+            uv_ip4_name(const_cast<sockaddr_in*>(&peer.addr.v4), ip, sizeof(ip));
+            port = ntohs(peer.addr.v4.sin_port);
+        }
+        else {
+            uv_ip6_name(const_cast<sockaddr_in6*>(&peer.addr.v6), ip, sizeof(ip));
+            port = ntohs(peer.addr.v6.sin6_port);
+        }
+        snprintf(out, outLen, "%s:%d", ip, port);
+    }
+
+    //提交一个已组装好的udp发送块，所有权交给libuv，完成后在回调里回收
+    static void send_udp_block(uv_udp_t* socket, const PeerAddr& dstAddr, UdpSendBlock* block, int packetLen)
+    {
+        if (socket == nullptr || block == nullptr || packetLen <= 0 || packetLen > MAX_PACKET_SIZE) {
+            release_udp_send_block(block);
+            return;
+        }
+
+        uv_buf_t buf = uv_buf_init(block->data, (unsigned int)packetLen);
+        const sockaddr* target = (dstAddr.family == AF_INET)
+            ? reinterpret_cast<const sockaddr*>(&dstAddr.addr.v4)
+            : reinterpret_cast<const sockaddr*>(&dstAddr.addr.v6);
+
+        int r = uv_udp_send(&block->req, socket, &buf, 1, target, on_udp_send_block_done);
+        if (r != 0) {
+            std::fprintf(stderr, "[UDP] send to client failed: %s\n", uv_strerror(r));
+            release_udp_send_block(block);
+        }
     }
 
 
@@ -70,9 +212,11 @@ namespace JXNet
         /*buf->base = static_cast<char*>(std::malloc(suggested_size));
         buf->len = static_cast<decltype(buf->len)>(suggested_size);*/
 
-       char* memPtr = ((NetPackageMemPoolManager*)handle->data)->allocPtr(suggested_size);
+       //udp 的 suggested_size 是64K，按它分配会瞬间吃光内存池，这里限制到单个最大包长
+       unsigned int size = (unsigned int)(suggested_size > MAX_PACKET_SIZE ? MAX_PACKET_SIZE : suggested_size);
+       char* memPtr = ((NetPackageMemPoolManager*)handle->data)->allocPtr(size);
        buf->base = memPtr;
-       buf->len = suggested_size;
+       buf->len = size;
     }
 
     // 每轮进入IO 等待前执行
@@ -152,11 +296,35 @@ namespace JXNet
     {
         ServerNetAppManager::getInstance()->_on_udp_recv_cb(handle, nread, buf, addr, flags);
     }
+
+    //kcp收发与超时清理定时器
+    void on_tick_timer(uv_timer_t* handle)
+    {
+        ServerNetAppManager::getInstance()->_on_tick_timer(handle);
+    }
    
 
 	ServerNetAppManager::ServerNetAppManager()
 	{
         serverStartTime  = std::chrono::steady_clock::now();
+        mNetThreadMemPoolMgr = nullptr;
+        mMainThreadMemPoolMgr = nullptr;
+
+        //用系统CSPRNG播种本地随机流，后续随机数从本地PRNG流生成，兼顾安全和速度
+        std::uint64_t seed = 0;
+        if (BCryptGenRandom(nullptr, reinterpret_cast<PUCHAR>(&seed), sizeof(seed), BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0) {
+            //CSPRNG失败时兜底
+            std::random_device rd;
+            seed = ((std::uint64_t)rd() << 32) ^ (std::uint64_t)rd();
+            seed ^= (std::uint64_t)std::chrono::high_resolution_clock::now().time_since_epoch().count();
+        }
+        mRandomEngine.seed(seed);
+
+        //conv自增起点取随机值，保证进程内唯一且初始不可预测
+        std::uint32_t convStart = (std::uint32_t)(mRandomEngine() & 0xFFFFFFFFu);
+        if (convStart == 0)
+            convStart = 1;
+        mNextConv.store(convStart, std::memory_order_relaxed);
 	}
 
 	ServerNetAppManager::~ServerNetAppManager()
@@ -182,32 +350,38 @@ namespace JXNet
 
         mNetThreadMemPoolMgr = new NetPackageMemPoolManager();
 
-        // TCP 服务器：监听 0.0.0.0:3656
+        //kcp 内部segment分配走定长内存池，大块分配回退malloc，必须在任何 ikcp_create 之前安装
+        ikcp_allocator(kcp_pool_alloc, kcp_pool_free);
+
+        // TCP 服务器
         uv_tcp_init(loop, &m_tcp_socket);
      
         sockaddr_in tcp_addr{};
-        uv_ip4_addr("0.0.0.0", 3656, &tcp_addr);
+        uv_ip4_addr("0.0.0.0", mTcpPort, &tcp_addr);
         int r = uv_tcp_bind(&m_tcp_socket, reinterpret_cast<const sockaddr*>(&tcp_addr), 0);
         if (r != 0) {
-            std::fprintf(stderr, "[TCP] bind 0.0.0.0:3656 failed: %s\n", uv_strerror(r));
+            std::fprintf(stderr, "[TCP] bind 0.0.0.0:%d failed: %s\n", mTcpPort, uv_strerror(r));
+            _notify_net_thread_init(false);
             return ;
         }
         r = uv_listen(reinterpret_cast<uv_stream_t*>(&m_tcp_socket), 128, on_new_tcp_connection);
         if (r != 0) {
             std::fprintf(stderr, "[TCP] listen failed: %s\n", uv_strerror(r));
+            _notify_net_thread_init(false);
             return ;
         }
         m_tcp_socket.data = mNetThreadMemPoolMgr;
-        std::printf("[TCP] listening on 0.0.0.0:3656\n");
+        std::printf("[TCP] listening on 0.0.0.0:%d\n", mTcpPort);
 
-        // UDP 服务器：监听 0.0.0.0:5636
+        // UDP 服务器
         uv_udp_init(loop, &m_udp_socket);
 
         sockaddr_in udp_addr{};
-        uv_ip4_addr("0.0.0.0", 5636, &udp_addr);
+        uv_ip4_addr("0.0.0.0", mUdpPort, &udp_addr);
         r = uv_udp_bind(&m_udp_socket, reinterpret_cast<const sockaddr*>(&udp_addr), 0);
         if (r != 0) {
-            std::fprintf(stderr, "[UDP] bind 0.0.0.0:5636 failed: %s\n", uv_strerror(r));
+            std::fprintf(stderr, "[UDP] bind 0.0.0.0:%d failed: %s\n", mUdpPort, uv_strerror(r));
+            _notify_net_thread_init(false);
             return;
         }
         m_udp_socket.data = mNetThreadMemPoolMgr;
@@ -215,11 +389,16 @@ namespace JXNet
         r = uv_udp_recv_start(&m_udp_socket, on_alloc_buffer, on_udp_recv_cb);
         if (r != 0) {
             std::fprintf(stderr, "[UDP] recv_start failed: %s\n", uv_strerror(r));
+            _notify_net_thread_init(false);
             return;
         }
-        std::printf("[UDP] listening on 0.0.0.0:5636\n");
+        std::printf("[UDP] listening on 0.0.0.0:%d\n", mUdpPort);
 
         uv_async_init(loop, &m_async, on_async_cmd);
+
+        //kcp 更新、超时清理、内存池回收都靠这个定时器驱动
+        uv_timer_init(loop, &m_tick_timer);
+        uv_timer_start(&m_tick_timer, on_tick_timer, NET_TICK_INTERVAL_MS, NET_TICK_INTERVAL_MS);
 
  
         uv_prepare_init(loop, &m_prepare_t); //uv每次进入IO等待期执行回调
@@ -227,6 +406,9 @@ namespace JXNet
          
         uv_check_init(loop, &m_check_t);  //uv每次IO完成后执行回调
         uv_check_start(&m_check_t, on_check_cb);
+
+        //所有handle和uv_async都已初始化，通知start()返回
+        _notify_net_thread_init(true);
 
 
 
@@ -256,19 +438,64 @@ namespace JXNet
 	bool ServerNetAppManager::start(int tcpPort, int udpPort)
 	{
         mainThreadId = std::this_thread::get_id();
+        mTcpPort = tcpPort;
+        mUdpPort = udpPort;
+
+        //主线程发送内存池，必须在主线程创建（allocPtr/freePtr要求调用线程是池所属线程）
+        if (mMainThreadMemPoolMgr == nullptr)
+            mMainThreadMemPoolMgr = new NetPackageMemPoolManager();
+
         if (!mNetThread)
         {
+            {
+                std::lock_guard<std::mutex> lk(mInitMutex);
+                mNetThreadInited = false;
+                mNetThreadInitOk = false;
+            }
             mNetThread = new std::thread(std::bind(&ServerNetAppManager::net_thread_loop, this, std::placeholders::_1), this);
+
+            //只在这里等待一次网络线程初始化完成，之后主线程可直接投递命令和uv_async_send
+            std::unique_lock<std::mutex> lk(mInitMutex);
+            mInitCv.wait(lk, [this] { return mNetThreadInited; });
+            return mNetThreadInitOk;
         }
-		
-		return true;
+
+        return true;
 	}
+
+
+    void ServerNetAppManager::_notify_net_thread_init(bool ok)
+    {
+        {
+            std::lock_guard<std::mutex> lk(mInitMutex);
+            mNetThreadInitOk = ok;
+            mNetThreadInited = true;
+        }
+        mInitCv.notify_one();
+    }
 
     void ServerNetAppManager::stop()
     {
         //只能在主线程调用
-        assert(mainThreadId == mNetThread->get_id() && "error: stop(), only can call in main thread!");
+        assert(mainThreadId == std::this_thread::get_id() && "error: stop(), only can call in main thread!");
 
+        if (mNetThread == nullptr)
+            return;
+
+        MainThreadCommand* cmd = new MainThreadCommand();
+        cmd->cmdId = MainCommandID::CMD_STOP;
+        _post_command(cmd);
+    }
+
+
+    void ServerNetAppManager::_post_command(MainThreadCommand* cmd)
+    {
+        if (cmd == nullptr)
+            return;
+        {
+            std::lock_guard<std::mutex> lk(mCommadMutex);
+            mCommandVec.push_back(cmd);
+        }
         uv_async_send(&m_async);
     }
 
@@ -354,164 +581,598 @@ namespace JXNet
             // 关闭客户端句柄
             uv_close((uv_handle_t*)stream, on_tcp_client_closed);
 
-            mNetReceivePackageQueue.emplace_back(MessageId::MSG_NONE, buf->base, buf->len, nread);
+            mNetThreadMemPoolMgr->freePtr(buf->base);
+            return;
         }
         //不再释放从内存池中复用
         //std::free(buf->base);
-        mNetReceivePackageQueue.emplace_back(buf->base, buf->len, nread);
+        if (nread == 0) {
+            mNetThreadMemPoolMgr->freePtr(buf->base);
+            return;
+        }
 
+        //tcp 通道暂时只做回显，内存直接归还
+          mNetThreadMemPoolMgr->freePtr(buf->base);
     }
 
     void ServerNetAppManager::_on_udp_recv_cb(uv_udp_t* handle, ssize_t nread, const uv_buf_t* buf, const sockaddr* addr, unsigned flags)
     {
         if (nread < 0) {
-            fprintf(stderr, "recv error: %s\n", uv_strerror(nread));
-            //不再释放从内存池中复用
-            //if(buf->base)
-            //    free(buf->base);
-            mNetThreadMemPoolMgr->freePtr(buf->base);
-            //mNetReceivePackageQueue.emplace_back(MessageId::MSG_NONE, buf->base, buf->len, nread);  //通过构造一个数据包在主线程归还内存到内存池
+            if (nread != UV_EOF)
+                fprintf(stderr, "recv error: %s\n", uv_strerror((int)nread));
+            if (buf->base)
+                mNetThreadMemPoolMgr->freePtr(buf->base);
             return;
         }
-        if (nread == 0) {
-            //可以直接释放，不再复用
-            //if(buf->base)
-            //   free(buf->base);
-            mNetThreadMemPoolMgr->freePtr(buf->base);
+        if (nread == 0 || addr == nullptr || buf->base == nullptr) {
+            //nread为0是收包结束通知，addr为空，直接归还
+            if (buf->base)
+                mNetThreadMemPoolMgr->freePtr(buf->base);
             return;
         }
       
         if (flags & UV_UDP_PARTIAL) {
             fprintf(stderr, "truncated udp packet, drop\n");
-            // 看是否是 mmsg chunk 决定要不要释放
-            if (!(flags & UV_UDP_MMSG_CHUNK)) {
-                //不再释放从内存池中复用
-                //free(buf->base);
+            if (!(flags & UV_UDP_MMSG_CHUNK))
                 mNetThreadMemPoolMgr->freePtr(buf->base);
-               // mNetReceivePackageQueue.emplace_back(MessageId::MSG_NONE, buf->base, buf->len, nread);  //通过构造一个数据包在主线程归还内存到内存池
-            }
             return;
         }
 
         if (flags & UV_UDP_MMSG_CHUNK) {
-            // 批量收包的单条报文，不要 free buf
-            if (nread > 0 && addr) {
-                // 处理这条报文, 此时buf不能归还内存池，需要进行拷贝
-                char* data = mNetThreadMemPoolMgr->allocPtr(nread);
-                memcpy(data, buf->base, nread);
-                mNetReceivePackageQueue.emplace_back(data, nread, nread);  //通过构造一个数据包在主线程归还内存到内存池
-            }
+            //批量收包的单条报文，整块buffer要等 MMSG_FREE 才能释放，这里必须拷贝一份
+            char* data = mNetThreadMemPoolMgr->allocPtr((unsigned int)nread);
+            memcpy(data, buf->base, (size_t)nread);
+            _process_udp_datagram(data, nread, addr);
             return;
         }
 
         if (flags & UV_UDP_MMSG_FREE) {
-            // recvmmsg 收尾，释放整块 buffer
-            //free(buf->base);
-            assert(nread == 0 && "error: should no data to handle!");
+            //recvmmsg 收尾，释放整块 buffer
             mNetThreadMemPoolMgr->freePtr(buf->base);
-            //mNetReceivePackageQueue.emplace_back(MessageId::MSG_NONE, buf->base, buf->len, nread);  //通过构造一个数据包在主线程归还内存到内存池
             return;
         }
       
-        static PeerAddr gPeerAddrConst;  //避免内存分配
-        char ip[INET6_ADDRSTRLEN];
-        int port;
+        //普通单包，内存所有权交给 _process_udp_datagram
+        _process_udp_datagram(buf->base, nread, addr);
+    }
+
+
+    void ServerNetAppManager::_process_udp_datagram(char* data, ssize_t nread, const sockaddr* addr)
+    {
+        PeerAddr peer{};
         if (addr->sa_family == AF_INET) {
-            struct sockaddr_in* sin = (struct sockaddr_in*)addr;
-        
-            uv_ip4_name(sin, ip, sizeof(ip));
-            port = ntohs(sin->sin_port);
-
-            gPeerAddrConst.family = AF_INET;
-            memcpy(&gPeerAddrConst.addr.v4, sin, sizeof(sockaddr_in));
-
+            peer.family = AF_INET;
+            memcpy(&peer.addr.v4, addr, sizeof(sockaddr_in));
         }
-        else if(addr->sa_family == AF_INET6){
-            struct sockaddr_in6* sin6 = (struct sockaddr_in6*)addr;
-            uv_ip6_name(sin6, ip, sizeof(ip));
-            port = ntohs(sin6->sin6_port);
-           
-            gPeerAddrConst.family = AF_INET6;
-            memcpy(&gPeerAddrConst.addr.v6, sin6, sizeof(sockaddr_in6));
-
+        else if (addr->sa_family == AF_INET6) {
+            peer.family = AF_INET6;
+            memcpy(&peer.addr.v6, addr, sizeof(sockaddr_in6));
+        }
+        else {
+            mNetThreadMemPoolMgr->freePtr(data);
+            return;
         }
 
-        //printf("Recv from %s:%d, len=%zd: %.*s\n", ip, port, nread, (int)nread, buf->base);
-        
+        const unsigned char channel = (unsigned char)data[0];
 
-        auto itr = mConnectedUdpClient.find(gPeerAddrConst);
-        if (itr != mConnectedUdpClient.end()) //处理已经连接的客户的消息
+        //握手包走独立信道，和已连接的数据包完全隔离，避免连上之后误喂给kcp
+        if (channel == HANDSHAKE_CHANNEL) {
+            _handle_udp_handshake(data, nread, peer);
+            mNetThreadMemPoolMgr->freePtr(data);
+            return;
+        }
+
+        auto itr = mConnectedUdpClient.find(peer);
+        if (itr == mConnectedUdpClient.end()) {
+            //未知地址，不是握手也不是已连接用户，丢弃
+            mNetThreadMemPoolMgr->freePtr(data);
+            return;
+        }
+
+        UdpClient& client = itr->second;
+        client.timeoutTime = _now_ms() + CONNECTED_IDLE_TIMEOUT_MS;
+
+        if (channel == RELIABLE_CHANNEL) {
+            if (nread > KCP_OUT_HEADER_SIZE) {
+                //ikcp_input 会把数据拷贝进自己的分段队列，这里可以直接归还
+                ikcp_input(client.kcp, data + KCP_OUT_HEADER_SIZE, (long)(nread - KCP_OUT_HEADER_SIZE));
+            }
+            mNetThreadMemPoolMgr->freePtr(data);
+            _drain_kcp_recv(client, peer);
+        }
+        else if (channel == UN_RELIABLE_CHANNEL) {
+            if (nread > KCP_OUT_HEADER_SIZE) {
+                //不可靠信道直接投递给主线程，内存所有权移交
+                _push_receive_package(data, (unsigned int)nread, data + KCP_OUT_HEADER_SIZE
+                    , (unsigned int)(nread - KCP_OUT_HEADER_SIZE), peer);
+            }
+            else {
+                mNetThreadMemPoolMgr->freePtr(data);
+            }
+        }
+        else {
+            printf("error udp recv channel :%d\n", channel);
+            mNetThreadMemPoolMgr->freePtr(data);
+        }
+    }
+
+
+    void ServerNetAppManager::_handle_udp_handshake(const char* data, ssize_t nread, const PeerAddr& peer)
+    {
+        if (nread < (ssize_t)HANDSHAKE_PACKET_SIZE) {
+            fprintf(stderr, "[UDP] handshake packet too short: %zd\n", nread);
+            return;
+        }
+
+        const UdpHandshake* hs = reinterpret_cast<const UdpHandshake*>(data + KCP_OUT_HEADER_SIZE);
+        const MessageId msgId = (MessageId)hs->msgId;
+
+        if (msgId == MessageId::MSG_C2S_UdpConnect) {
+            //已经正式连接过，直接回成功并把conv下发，客户端掉线重连/服务端未重启时可自愈
+            auto connected = mConnectedUdpClient.find(peer);
+            if (connected != mConnectedUdpClient.end()) {
+                connected->second.timeoutTime = _now_ms() + CONNECTED_IDLE_TIMEOUT_MS;
+                _send_handshake_reply(peer, (std::uint16_t)MessageId::MSG_S2C_UdpConnectSuccess, hs->seq
+                    , connected->second.conv, UdpConnectResult::OK, connected->second.session);
+                return;
+            }
+
+            //同一地址重复请求（客户端重试、丢包），幂等返回同一个session，只刷新有效期
+            auto pending = mToConnectUdpClient.find(peer);
+            if (pending != mToConnectUdpClient.end()) {
+                pending->second.timeoutTime = _now_ms() + PENDING_CONNECT_TIMEOUT_MS;
+                _send_handshake_reply(peer, (std::uint16_t)MessageId::MSG_S2C_UdpConnect, hs->seq
+                    , pending->second.conv, UdpConnectResult::OK, pending->second.session);
+                return;
+            }
+
+            if (mToConnectUdpClient.size() >= MAX_PENDING_CONNECT_CLIENT) {
+                _send_handshake_reply(peer, (std::uint16_t)MessageId::MSG_S2C_UdpConnect, hs->seq
+                    , 0, UdpConnectResult::SERVER_BUSY, std::string());
+                return;
+            }
+
+            UdpClient newClient;
+            newClient.clientAddr = peer;
+            newClient.clinetState = (int)UdpClientState::PENDING;
+            //session生成后查重，避免覆盖mSessionToAddr里已有记录
+            do {
+                newClient.session = _generate_session();
+            } while (mSessionToAddr.find(newClient.session) != mSessionToAddr.end());
+            newClient.conv = _generate_conv();
+            newClient.timeoutTime = _now_ms() + PENDING_CONNECT_TIMEOUT_MS;
+
+            //kcp 的 user 保存对端地址给 output 回包用，必须堆分配
+            UdpKcpContext* kcpCtx = new UdpKcpContext();
+            kcpCtx->addr = peer;
+            newClient.clientData = kcpCtx;
+            newClient.kcp = ikcp_create(newClient.conv, kcpCtx);
+            newClient.kcp->output = &ServerNetAppManager::_kcp_output_cb;
+            //flush直接从发送块池申请输出缓冲，输出回调不再分配和拷贝
+            newClient.kcp->output_alloc = &ServerNetAppManager::_kcp_output_buffer_alloc;
+            ikcp_nodelay(newClient.kcp, 1, 10, 2, 1);
+            ikcp_wndsize(newClient.kcp, 128, 128);
+            ikcp_setmtu(newClient.kcp, KCP_UDP_MTU);
+
+            mSessionToAddr[newClient.session] = peer;
+            mToConnectUdpClient.emplace(peer, newClient);
+
+            char addrText[64] = { 0 };
+            peer_to_string(peer, addrText, sizeof(addrText));
+            printf("[UDP] pending connect from %s, session=%s conv=%u\n"
+                , addrText, newClient.session.c_str(), newClient.conv);
+
+            _send_handshake_reply(peer, (std::uint16_t)MessageId::MSG_S2C_UdpConnect, hs->seq
+                , newClient.conv, UdpConnectResult::OK, newClient.session);
+            return;
+        }
+
+        if (msgId == MessageId::MSG_C2S_UdpConnectVerify) {
+            std::string session(hs->session, SESSION_STRING_LEN);
+
+            auto sessionItr = mSessionToAddr.find(session);
+            if (sessionItr == mSessionToAddr.end()) {
+                _send_handshake_reply(peer, (std::uint16_t)MessageId::MSG_S2C_UdpConnectSuccess, hs->seq
+                    , 0, UdpConnectResult::SESSION_INVALID, std::string());
+                return;
+            }
+
+            auto pending = mToConnectUdpClient.find(sessionItr->second);
+            if (pending == mToConnectUdpClient.end()) {
+                mSessionToAddr.erase(sessionItr);
+                _send_handshake_reply(peer, (std::uint16_t)MessageId::MSG_S2C_UdpConnectSuccess, hs->seq
+                    , 0, UdpConnectResult::SESSION_INVALID, std::string());
+                return;
+            }
+
+            //严格校验 IP+端口，防止别人抢注session
+            if (!PeerAddrEqual()(pending->second.clientAddr, peer)) {
+                printf("[UDP] session %s addr mismatch, drop\n", session.c_str());
+                _send_handshake_reply(peer, (std::uint16_t)MessageId::MSG_S2C_UdpConnectSuccess, hs->seq
+                    , 0, UdpConnectResult::ADDR_MISMATCH, std::string());
+                return;
+            }
+
+            //正式接入：把待连接里的kcp整体搬到已连接表，不能重建，否则conv和收发窗口都作废
+            UdpClient connectedClient = pending->second;
+            connectedClient.clinetState = (int)UdpClientState::CONNECTED;
+            connectedClient.timeoutTime = _now_ms() + CONNECTED_IDLE_TIMEOUT_MS;
+
+            mToConnectUdpClient.erase(pending);
+            mSessionToAddr.erase(sessionItr);
+            mConnectedUdpClient[peer] = connectedClient;
+
+            char addrText[64] = { 0 };
+            peer_to_string(peer, addrText, sizeof(addrText));
+            printf("[UDP] client connected %s, session=%s conv=%u, online=%zu\n"
+                , addrText, connectedClient.session.c_str(), connectedClient.conv, mConnectedUdpClient.size());
+
+            _send_handshake_reply(peer, (std::uint16_t)MessageId::MSG_S2C_UdpConnectSuccess, hs->seq
+                , connectedClient.conv, UdpConnectResult::OK, connectedClient.session);
+            return;
+        }
+
+        //未知握手消息，忽略
+    }
+
+
+    void ServerNetAppManager::_send_handshake_reply(const PeerAddr& peer, std::uint16_t msgId, std::uint32_t seq
+        , std::uint32_t conv, UdpConnectResult result, const std::string& session)
+    {
+        UdpSendBlock* block = alloc_udp_send_block();
+        block->data[0] = (char)HANDSHAKE_CHANNEL;
+
+        UdpHandshake* hs = reinterpret_cast<UdpHandshake*>(block->data + KCP_OUT_HEADER_SIZE);
+        *hs = UdpHandshake{};
+        hs->msgId = msgId;
+        hs->seq = seq;
+        hs->conv = conv;
+        hs->result = (std::uint8_t)result;
+        if (!session.empty())
+            memcpy(hs->session, session.data(), session.size() > SESSION_STRING_LEN ? SESSION_STRING_LEN : session.size());
+
+        send_udp_block(&m_udp_socket, peer, block, (int)HANDSHAKE_PACKET_SIZE);
+    }
+
+
+    void ServerNetAppManager::_send_udp_raw(const PeerAddr& dstAddr, const void* data, int len)
+    {
+        if (len <= 0 || data == nullptr || len > MAX_PACKET_SIZE)
+            return;
+
+        UdpSendBlock* block = alloc_udp_send_block();
+        memcpy(block->data, data, (size_t)len);
+        send_udp_block(&m_udp_socket, dstAddr, block, len);
+    }
+
+
+    char* ServerNetAppManager::alloc_reliable_send_buffer(const PeerAddr& dstAddr, unsigned int len)
+    {
+        assert(mainThreadId == std::this_thread::get_id() && "error: alloc_reliable_send_buffer(), only can call in main thread!");
+
+        if (len == 0 || len > (unsigned int)(MemPoolSize - sizeof(MemDataObjPool)) || mMainThreadMemPoolMgr == nullptr)
+            return nullptr;
+
+        //主线程池直接申请业务体缓冲，调用方写入后帧尾统一提交，省掉调用方数据到池缓冲的拷贝
+        char* pBuf = mMainThreadMemPoolMgr->allocPtr((int)len);
+
+        mToSendPackageQueue.emplace_back(pBuf, (int)len, true);
+        WriteRequest& wr = mToSendPackageQueue.back();
+        wr.kind = WriteRequest::Kind::UDP_RELIABLE;
+        wr.peerAddr = dstAddr;
+        return pBuf;
+    }
+
+
+    char* ServerNetAppManager::alloc_unreliable_send_buffer(const PeerAddr& dstAddr, unsigned int len)
+    {
+        assert(mainThreadId == std::this_thread::get_id() && "error: alloc_unreliable_send_buffer(), only can call in main thread!");
+
+        if (len == 0 || len + KCP_OUT_HEADER_SIZE > MAX_PACKET_SIZE || mMainThreadMemPoolMgr == nullptr)
+            return nullptr;
+
+        //预留1字节信道头，网络线程拿到池内存后直接uv_udp_send，无额外拷贝
+        char* pBuf = mMainThreadMemPoolMgr->allocPtr((int)(len + KCP_OUT_HEADER_SIZE));
+        pBuf[0] = (char)UN_RELIABLE_CHANNEL;
+
+        mToSendPackageQueue.emplace_back(pBuf, (int)(len + KCP_OUT_HEADER_SIZE), true);
+        WriteRequest& wr = mToSendPackageQueue.back();
+        wr.kind = WriteRequest::Kind::UDP_UNRELIABLE;
+        wr.peerAddr = dstAddr;
+        return pBuf + KCP_OUT_HEADER_SIZE;
+    }
+
+
+    void ServerNetAppManager::send_unreliable(PeerAddr& dstAddr, const void* data, int len)
+    {
+        assert(mainThreadId == std::this_thread::get_id() && "error: send_unreliable(), only can call in main thread!");
+
+        if (data == nullptr || len <= 0)
+            return;
+
+        char* dst = alloc_unreliable_send_buffer(dstAddr, (unsigned int)len);
+        if (dst != nullptr)
+            memcpy(dst, data, (size_t)len);
+    }
+
+
+    void ServerNetAppManager::_return_main_send_buffer(char* ptr)
+    {
+        if (ptr == nullptr)
+            return;
+
+        std::lock_guard<std::mutex> lk(mReturnedMainSendBufferMutex);
+        mReturnedMainSendBuffers.push_back(ptr);
+    }
+
+
+    void ServerNetAppManager::_on_udp_send_req_done(uv_udp_send_t* req, int status)
+    {
+        if (status < 0) {
+            std::fprintf(stderr, "[UDP] send failed: %s\n", uv_strerror(status));
+        }
+
+        ServerNetAppManager* mgr = getInstance();
+        if (req != nullptr) {
+            WriteRequest* wr = reinterpret_cast<WriteRequest*>(
+                reinterpret_cast<char*>(req) - offsetof(WriteRequest, udpReq));
+            if (wr->pBuf != nullptr) {
+                mgr->_return_main_send_buffer(wr->pBuf);
+                wr->pBuf = nullptr;
+            }
+        }
+
+        if (mgr->mNetPendingUdpSends > 0)
+            --mgr->mNetPendingUdpSends;
+        //在途请求全部完成后清理本批请求，并继续处理期间新提交的下一批
+        if (mgr->mNetPendingUdpSends == 0 && !mgr->mNetDrainingSendQueue) {
+            mgr->mNetInFlightRequests.clear();
+            mgr->_drain_send_queue();
+        }
+    }
+
+
+    void ServerNetAppManager::_drain_send_queue()
+    {
+        //上一批还有在途udp发送或正在发送中，等完成回调再继续，保持mNetInFlightRequests地址稳定
+        if (mNetDrainingSendQueue || mNetPendingUdpSends > 0)
+            return;
+
         {
-            char* packetBuf = buf->base;
-            if (packetBuf[0] == RELIABLE_CHANNEL)  //可靠信道
-            {
-                ikcp_input(itr->second.kcp, packetBuf + KCP_OUT_HEADER_SIZE, nread - 1);
+            std::lock_guard<std::mutex> lk(mSendQueueMutex);
+            if (mSendingPackageQueue.empty())
+                return;
+            //整批直接交换内存，无逐包拷贝
+            mNetInFlightRequests.clear();
+            mNetInFlightRequests.swap(mSendingPackageQueue);
+        }
 
-                /* 尝试取出所有已重组完成的消息 */
-                while (1) {
-                    int size = ikcp_peeksize(itr->second.kcp);
-                    if (size <= 0) break;
-                    char* recv_buf = mNetThreadMemPoolMgr->allocPtr(size + 4);
-                    int readLen = ikcp_recv(itr->second.kcp, recv_buf, size);
-                    if (readLen <= 0)
-                    {
-                        mNetThreadMemPoolMgr->freePtr(recv_buf);
-                        break;
-                    }
-                    mNetReceivePackageQueue.emplace_back(recv_buf, size, readLen);
+        mNetDrainingSendQueue = true;
+        for (size_t i = 0; i < mNetInFlightRequests.size(); i++) {
+            WriteRequest& wr = mNetInFlightRequests[i];
+            if (wr.pBuf == nullptr || wr.bufLen <= 0)
+                continue;
+
+            if (wr.kind == WriteRequest::Kind::UDP_RELIABLE) {
+                auto itr = mConnectedUdpClient.find(wr.peerAddr);
+                if (itr == mConnectedUdpClient.end() || itr->second.kcp == nullptr) {
+                    _return_main_send_buffer(wr.pBuf);
+                    wr.pBuf = nullptr;
+                    continue;
                 }
 
+                int r = ikcp_send(itr->second.kcp, wr.pBuf, wr.bufLen);
+                if (r < 0)
+                    std::fprintf(stderr, "[UDP] ikcp_send failed: %d len=%d\n", r, wr.bufLen);
+                else
+                    ikcp_flush(itr->second.kcp);
+
+                //ikcp_send已同步拷贝进kcp分片，主线程缓冲可立即归还
+                _return_main_send_buffer(wr.pBuf);
+                wr.pBuf = nullptr;
             }
-            else if (packetBuf[0] == UN_RELIABLE_CHANNEL)  //不可靠信道
-            {
-                mNetReceivePackageQueue.emplace_back(buf->base, buf->len, nread);
-            }
-            else
-            {
-                printf("error udp recv channel :%d", packetBuf[0]);
-            }
-           
-        }
-        else
-        {
-            NetPackage package(buf->base, buf->len, nread);
-            if (package.msgId == MessageId::MSG_C2S_UdpConnect)
-            {
-                UdpClient newClient;
-                newClient.clientAddr = gPeerAddrConst;
+            else if (wr.kind == WriteRequest::Kind::UDP_UNRELIABLE) {
+                if (wr.peerAddr.family != AF_INET && wr.peerAddr.family != AF_INET6) {
+                    _return_main_send_buffer(wr.pBuf);
+                    wr.pBuf = nullptr;
+                    continue;
+                }
 
-                newClient.kcp = ikcp_create(gUniqueId++, newClient.clientData);
+                uv_buf_t buf = uv_buf_init(wr.pBuf, (unsigned int)wr.bufLen);
+                const sockaddr* target = (wr.peerAddr.family == AF_INET)
+                    ? reinterpret_cast<const sockaddr*>(&wr.peerAddr.addr.v4)
+                    : reinterpret_cast<const sockaddr*>(&wr.peerAddr.addr.v6);
 
-                newClient.timeoutTime = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - serverStartTime).count();
-                newClient.timeoutTime += connectTimeOutTime;
-                mToConnectUdpClient.push_back(newClient);
-
-                uv_udp_send_t* req = new uv_udp_send_t();
-                
-                MainThreadCommand* cmd = new MainThreadCommand();
-                cmd->data = new char[8];
-                cmd->dataLen = 8;
-                cmd->bFreeData = true;
-                req->data = cmd;
-                char* pData = cmd->data;
-                static MessageId msgId = MessageId::MSG_S2C_UdpConnect;
-                memcpy(pData, &msgId, sizeof(MessageId));
-                pData += sizeof(MessageId);
-
-                
-                uv_buf_t buf = uv_buf_init(cmd->data, cmd->dataLen);
-                int r = uv_udp_send(req, &m_udp_socket, &buf, 1, reinterpret_cast<const sockaddr*>(&m_server_addr), on_udp_send_cmd_done);
+                ++mNetPendingUdpSends;
+                int r = uv_udp_send(&wr.udpReq, &m_udp_socket, &buf, 1, target, _on_udp_send_req_done);
                 if (r != 0) {
-                    std::fprintf(stderr, "[client] CMD_UDP_SEND failed: %s\n", uv_strerror(r));
-                    delete cmd;
+                    std::fprintf(stderr, "[UDP] send to client failed: %s\n", uv_strerror(r));
+                    --mNetPendingUdpSends;
+                    _return_main_send_buffer(wr.pBuf);
+                    wr.pBuf = nullptr;
                 }
-                //mToConnectUdpClient.insert()
+            }
+            else {
+                //TCP发送暂未接入具体tcp客户端，内存直接归还
+                _return_main_send_buffer(wr.pBuf);
+                wr.pBuf = nullptr;
+            }
+        }
+        mNetDrainingSendQueue = false;
+
+        //全部是可靠包或发送失败时没有在途请求，直接清空以便下次复用
+        if (mNetPendingUdpSends == 0)
+            mNetInFlightRequests.clear();
+    }
+
+
+    void ServerNetAppManager::_push_receive_package(char* poolPtr, unsigned int bufLen, const char* dataStart
+        , unsigned int dataLen, const PeerAddr& peer)
+    {
+        NetPackage package(poolPtr, bufLen, dataStart, dataLen);
+        package.peerAddr = peer;
+        package.bHasPeer = true;
+
+        std::lock_guard<std::mutex> lock(mRecvQueueMutex);
+        mNetReceivePackageQueue.emplace_back(package);
+    }
+
+
+    void ServerNetAppManager::_drain_kcp_recv(UdpClient& client, const PeerAddr& peer)
+    {
+        while (true) {
+            int size = ikcp_peeksize(client.kcp);
+            if (size <= 0)
+                break;
+
+            char* recvBuf = mNetThreadMemPoolMgr->allocPtr((unsigned int)size);
+            int readLen = ikcp_recv(client.kcp, recvBuf, size);
+            if (readLen <= 0) {
+                mNetThreadMemPoolMgr->freePtr(recvBuf);
+                break;
             }
 
+            _push_receive_package(recvBuf, (unsigned int)size, recvBuf, (unsigned int)readLen, peer);
+        }
+    }
+
+
+    void ServerNetAppManager::_release_udp_client(UdpClient& client)
+    {
+        if (client.kcp != nullptr) {
+            ikcp_release(client.kcp);
+            client.kcp = nullptr;
+        }
+        if (client.clientData != nullptr) {
+            delete reinterpret_cast<UdpKcpContext*>(client.clientData);
+            client.clientData = nullptr;
+        }
+    }
+
+
+    void ServerNetAppManager::_sweep_timeout()
+    {
+        const std::int64_t now = _now_ms();
+
+        //待连接会话过期
+        for (auto itr = mToConnectUdpClient.begin(); itr != mToConnectUdpClient.end(); ) {
+            if (now >= itr->second.timeoutTime) {
+                printf("[UDP] pending connect expired, session=%s\n", itr->second.session.c_str());
+                mSessionToAddr.erase(itr->second.session);
+                _release_udp_client(itr->second);
+                itr = mToConnectUdpClient.erase(itr);
+            }
+            else {
+                ++itr;
+            }
         }
 
+        //已连接用户空闲超时踢出
+        for (auto itr = mConnectedUdpClient.begin(); itr != mConnectedUdpClient.end(); ) {
+            if (now >= itr->second.timeoutTime) {
+                printf("[UDP] client timeout, session=%s, online=%zu\n"
+                    , itr->second.session.c_str(), mConnectedUdpClient.size() - 1);
+                _release_udp_client(itr->second);
+                itr = mConnectedUdpClient.erase(itr);
+            }
+            else {
+                ++itr;
+            }
+        }
+    }
 
-        //free(buf->base);
+
+    void ServerNetAppManager::_drain_returned_buffer()
+    {
+        std::vector<char*> buffers;
+        {
+            std::lock_guard<std::mutex> lock(mReturnedBufferMutex);
+            if (mReturnedBufferQueue.empty())
+                return;
+            buffers.swap(mReturnedBufferQueue);
+        }
+
+        for (size_t i = 0; i < buffers.size(); i++) {
+            mNetThreadMemPoolMgr->freePtr(buffers[i]);
+        }
+    }
+
+
+    void ServerNetAppManager::_on_tick_timer(uv_timer_t* handle)
+    {
+        const std::int64_t now = _now_ms();
+
+        //主线程用完的内存归还到内存池
+        _drain_returned_buffer();
+        //内存池只前进不回退，必须定期回收空闲池，否则会无限增长
+        mNetThreadMemPoolMgr->recycleIdlePools();
+
+        //kcp 收发驱动
+        for (auto itr = mConnectedUdpClient.begin(); itr != mConnectedUdpClient.end(); ++itr) {
+            if (itr->second.kcp == nullptr)
+                continue;
+            ikcp_update(itr->second.kcp, (IUINT32)now);
+            ikcp_flush(itr->second.kcp);
+        }
+
+        _sweep_timeout();
+    }
+
+
+    std::uint32_t ServerNetAppManager::_generate_conv()
+    {
+        //原子自增保证进程内唯一，跳过0
+        for (;;) {
+            std::uint32_t conv = mNextConv.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (conv != 0)
+                return conv;
+        }
+    }
+
+
+    std::string ServerNetAppManager::_generate_session()
+    {
+        char text[SESSION_STRING_LEN + 1] = { 0 };
+        for (int i = 0; i < SESSION_STRING_LEN; i += 8) {
+            std::uint32_t part = (std::uint32_t)(mRandomEngine() & 0xFFFFFFFFu);
+            snprintf(text + i, 9, "%08x", part);
+        }
+        return std::string(text, SESSION_STRING_LEN);
+    }
+
+
+    std::int64_t ServerNetAppManager::_now_ms()
+    {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - serverStartTime).count();
+    }
+
+
+    char* ServerNetAppManager::_kcp_output_buffer_alloc(int size, ikcpcb* kcp, void* user)
+    {
+        if (size <= 0 || size + KCP_OUT_HEADER_SIZE > MAX_PACKET_SIZE)
+            return nullptr;
+
+        UdpSendBlock* block = alloc_udp_send_block();
+        block->data[0] = (char)RELIABLE_CHANNEL;
+        //返回给kcp写入的位置，flush组装完成后_kcp_output_cb直接把整块交出去发送
+        return block->data + KCP_OUT_HEADER_SIZE;
+    }
+
+
+    int ServerNetAppManager::_kcp_output_cb(const char* buf, int len, ikcpcb* kcp, void* user)
+    {
+        if (user == nullptr || buf == nullptr || len <= 0 || len + KCP_OUT_HEADER_SIZE > MAX_PACKET_SIZE)
+            return -1;
+
+        //buf来自_kcp_output_buffer_alloc返回的UdpSendBlock内部，直接还原成发送块，零拷贝发送
+        UdpKcpContext* kcpCtx = reinterpret_cast<UdpKcpContext*>(user);
+        ServerNetAppManager* mgr = getInstance();
+        UdpSendBlock* block = reinterpret_cast<UdpSendBlock*>(
+            const_cast<char*>(buf) - KCP_OUT_HEADER_SIZE - offsetof(UdpSendBlock, data));
+
+        send_udp_block(&mgr->m_udp_socket, kcpCtx->addr, block, len + KCP_OUT_HEADER_SIZE);
+        return 0;
     }
 
 
@@ -528,8 +1189,13 @@ namespace JXNet
     {
         assert(mainThreadId == std::this_thread::get_id() && "error: send_text(), only can call in main thread!");
      
-        char* pData = mMainThreadMemPoolMgr->allocPtr(text.size());
-        mToSendPackageQueue.emplace_back(pData, text.size(), true);
+        if (text.empty() || mMainThreadMemPoolMgr == nullptr)
+            return;
+
+        char* pData = mMainThreadMemPoolMgr->allocPtr((int)text.size());
+        memcpy(pData, text.data(), text.size());
+        mToSendPackageQueue.emplace_back(pData, (int)text.size(), true);
+        mToSendPackageQueue.back().kind = WriteRequest::Kind::TCP_TEXT;
       
     
         //uv_buf_t buf = uv_buf_init(&wr->data[0], static_cast<unsigned int>(wr->data.size()));
@@ -544,135 +1210,90 @@ namespace JXNet
     void ServerNetAppManager::subMitAllSendPackageToNetThread()
     {
         assert(mainThreadId == std::this_thread::get_id() && "error: subMitAllSendPackageToNetThread(), only can call in main thread!");
-        std::lock_guard lock(mSendQueueMutex);
-        
-        //已经全部发送完成直接提交新队列
-        if (mSendingPackageQueue.size() == 0)
+
+        //回收网络线程发送完成后归还的主线程内存池缓冲（freePtr要求在主线程调用）
+        std::vector<char*> returned;
         {
-            if (mSendingPackageQueue.size() < mToSendPackageQueue.size())
-                mSendingPackageQueue.reserve(mToSendPackageQueue.size() * 1.2);  //多分配内存防止重分配内存
-            else if (mSendingPackageQueue.size() > mToSendPackageQueue.size() * 2)
-            {
-                std::vector<WriteRequest> newQueue;
-                mSendingPackageQueue.swap(newQueue);  //释放多余内存
-                mSendingPackageQueue.reserve(mToSendPackageQueue.size() * 1.2); 
+            std::lock_guard<std::mutex> lk(mReturnedMainSendBufferMutex);
+            if (!mReturnedMainSendBuffers.empty())
+                returned.swap(mReturnedMainSendBuffers);
+        }
+        if (!returned.empty()) {
+            for (size_t i = 0; i < returned.size(); i++)
+                mMainThreadMemPoolMgr->freePtr(returned[i]);
+            mMainThreadMemPoolMgr->recycleIdlePools();
+        }
+
+        if (mToSendPackageQueue.empty())
+            return;
+
+        bool needWake = false;
+        {
+            std::lock_guard<std::mutex> lock(mSendQueueMutex);
+            if (mSendingPackageQueue.empty()) {
+                //网络线程已取走上一批，直接交换内存，无逐包拷贝
+                mSendingPackageQueue.swap(mToSendPackageQueue);
             }
-                
-            //交换内存
-            mSendingPackageQueue.swap(mToSendPackageQueue);
+            else {
+                //上一批还没被网络线程取走，追加到尾部
+                mSendingPackageQueue.insert(mSendingPackageQueue.end()
+                    , std::make_move_iterator(mToSendPackageQueue.begin())
+                    , std::make_move_iterator(mToSendPackageQueue.end()));
+                mToSendPackageQueue.clear();
+            }
+            needWake = !mSendingPackageQueue.empty();
         }
-        else
-        {
-            ////上一次提交的数据还没有被发送，不能通过交换内存直接提交，需要一个一个提交，自旋 500us 时间提交
-            //auto startTime = std::chrono::steady_clock::now();
-            //printf("Warn: MainThread try Wait Net Thread to send finish!");
-            //while (true) {
-            //    if (mSendingPackageQueue.size() == 0)
-            //    {
-            //        if (mSendingPackageQueue.size() < mToSendPackageQueue.size())
-            //            mSendingPackageQueue.reserve(mToSendPackageQueue.size() * 1.2);  //多分配内存防止重分配内存
-            //        else if (mSendingPackageQueue.size() > mToSendPackageQueue.size() * 2)
-            //        {
-            //            std::vector<WriteRequest> newQueue;
-            //            mSendingPackageQueue.swap(newQueue);  //释放多余内存
-            //            mSendingPackageQueue.reserve(mToSendPackageQueue.size() * 1.2);
-            //        }
 
-            //        //交换内存
-            //        mSendingPackageQueue.swap(mToSendPackageQueue);
-            //        break;
-            //    }
-
-            //    auto endTime = std::chrono::steady_clock::now();
-            //    long long dt = std::chrono::duration_cast<std::chrono::microseconds>(endTime - startTime).count();
-            //    if (dt > 500)
-            //    {
-            //        break;
-            //    }
-
-            //}
-        }
-        
- 
-        
-     
-
-        //主线程持有，主线程发送数据临时发送队列
-        std::vector<WriteRequest> mToSendPackageQueue;
-        //网络线程持有，正在发送的数据包队列，直接和主线程的队列交换内存
-        std::vector< WriteRequest> mSendingPackageQueue;
-
+        //整帧只唤醒网络线程一次
+        if (needWake)
+            uv_async_send(&m_async);
     }
 
     bool ServerNetAppManager::handle_net_package(NetPackage& package)
     {
-        assert(mainThreadId == std::this_thread::get_id() && "error: stop(), only can call in main thread!");
+        assert(mainThreadId == std::this_thread::get_id() && "error: handle_net_package(), only can call in main thread!");
 
+        std::lock_guard<std::mutex> lock(mRecvQueueMutex);
+        if (mNetReceivePackageQueue.empty())
+            return false;
 
-    
-        return false;
+        package = mNetReceivePackageQueue.front();
+        mNetReceivePackageQueue.pop_front();
+        return true;
     }
 
     void ServerNetAppManager::reuse_net_package(NetPackage& package)
     {
-        assert(mainThreadId == std::this_thread::get_id() && "error: stop(), only can call in main thread!");
-        
+        assert(mainThreadId == std::this_thread::get_id() && "error: reuse_net_package(), only can call in main thread!");
+
+        //内存池属于网络线程，主线程只能把地址还回去，由网络线程统一 freePtr
+        if (package.pPoolPtr == nullptr)
+            return;
+
+        {
+            std::lock_guard<std::mutex> lock(mReturnedBufferMutex);
+            mReturnedBufferQueue.push_back(package.pPoolPtr);
+        }
+        package.pPoolPtr = nullptr;
     }
 
     void ServerNetAppManager::_on_async_cmd(uv_async_t* h)
     {
-     
-        std::lock_guard<std::mutex> lk(mCommadMutex);
+        //处理主线程帧尾提交的发送队列
+        _drain_send_queue();
 
-        for (size_t i = 0; i < mCommandVec.size(); i++)
+        std::vector<MainThreadCommand*> commands;
         {
-            // 在这里 uv_udp_send / uv_write 发送
-            MainThreadCommand* cmd = mCommandVec.at(i);
+            std::lock_guard<std::mutex> lk(mCommadMutex);
+            commands.swap(mCommandVec);
+        }
+
+        for (size_t i = 0; i < commands.size(); i++)
+        {
+            MainThreadCommand* cmd = commands.at(i);
 
             switch (cmd->cmdId)
             {
-            case MainCommandID::CMD_TCP_SEND:
-            {
-                if (cmd->dataLen == 0 || cmd->data == nullptr)
-                    break;
-                uv_write_t* req = new uv_write_t();
-                req->data = cmd;
-                uv_buf_t buf = uv_buf_init(cmd->data, cmd->dataLen);
-                int r = uv_write(req, reinterpret_cast<uv_stream_t*>(&m_tcp_socket), &buf, 1, on_tcp_send_cmd_done);
-                if (r != 0) {
-                    std::fprintf(stderr, "[client] uv_write failed: %s\n", uv_strerror(r));
-                    delete cmd;
-                }
-            }
-                break;
-            case MainCommandID::CMD_UDP_SEND:
-            {
-                if (cmd->dataLen == 0 || cmd->data == nullptr)
-                    break;
-                uv_udp_send_t* req = new uv_udp_send_t();
-                req->data = cmd;
-                uv_buf_t buf = uv_buf_init(cmd->data, cmd->dataLen);
-                int r = uv_udp_send(req, &m_udp_socket, &buf, 1, reinterpret_cast<const sockaddr*>(&m_server_addr), on_udp_send_cmd_done);
-                if (r != 0) {
-                    std::fprintf(stderr, "[client] CMD_UDP_SEND failed: %s\n", uv_strerror(r));
-                    delete cmd;
-                }
-            }
-                break;
-            case MainCommandID::CMD_P2P_SEND:
-            {
-                if (cmd->dataLen == 0 || cmd->data == nullptr)
-                    break;
-                uv_udp_send_t* req = new uv_udp_send_t();
-                req->data = cmd;
-                uv_buf_t buf = uv_buf_init(cmd->data, cmd->dataLen);
-                int r = uv_udp_send(req, &m_udp_socket, &buf, 1, reinterpret_cast<const sockaddr*>(&m_server_addr), on_udp_send_cmd_done);
-                if (r != 0) {
-                    std::fprintf(stderr, "[client] CMD_UDP_SEND failed: %s\n", uv_strerror(r));
-                    delete cmd;
-                }
-            }
-                break;
             case MainCommandID::CMD_STOP:
             {
                 _close_all();
@@ -681,46 +1302,10 @@ namespace JXNet
             default:
                 break;
             }
+
+            delete cmd;
         }
-        mCommandVec.clear();
-       
     }
-
-    void ServerNetAppManager::on_udp_connect()
-    {
-
-        uv_udp_send_t* req = new uv_udp_send_t();
-      
-        //int dataLen = 4;
-        //char* data = new char[dataLen];
-        //data[0] = 'h';
-        //data[1] = 'i';
-        //data[2] = 'c';
-        //data[3] = '\0';
-
-        //uv_buf_t buf = uv_buf_init(data, dataLen);
-        //int r = uv_udp_send(req, &m_udp_socket, &buf, 1, reinterpret_cast<const sockaddr*>(&m_server_addr), on_udp_send_done);
-        //if (r != 0) {
-        //    std::fprintf(stderr, "[client] do_udp_connect() failed: %s\n", uv_strerror(r));
-        //    delete[] data;
-        //}
-
-        ////开始接收数据
-        //r = uv_udp_recv_start(&m_udp_socket, alloc_buffer, on_udp_recv_cb);
-        //if (r != 0) {
-        //    std::fprintf(stderr, "[client] uv_udp_recv_start failed: %s\n", uv_strerror(r));
-        //}
-    }
-
-    void ServerNetAppManager::handle_udp_net_message(uv_udp_t* handle, ssize_t nread, const uv_buf_t* buf, const sockaddr* addr, unsigned flags)
-    {
-
-    }
-
-
-
-
-
 
     void ServerNetAppManager::_close_all()
     {
@@ -729,12 +1314,29 @@ namespace JXNet
         //udp socket停止接收数据
         uv_udp_recv_stop(&m_udp_socket);
 
+        uv_timer_stop(&m_tick_timer);
 
+        //释放所有连接与待连接的kcp
+        for (auto itr = mToConnectUdpClient.begin(); itr != mToConnectUdpClient.end(); ++itr) {
+            _release_udp_client(itr->second);
+        }
+        mToConnectUdpClient.clear();
+        mSessionToAddr.clear();
+
+        for (auto itr = mConnectedUdpClient.begin(); itr != mConnectedUdpClient.end(); ++itr) {
+            _release_udp_client(itr->second);
+        }
+        mConnectedUdpClient.clear();
+
+        //所有kcp已释放，清空segment内存池和udp发送块空闲表
+        kcp_pool_clear();
+        free_udp_send_block_pool();
+
+        if (!uv_is_closing(reinterpret_cast<uv_handle_t*>(&m_tick_timer))) {
+            uv_close(reinterpret_cast<uv_handle_t*>(&m_tick_timer), nullptr);
+        }
         if (!uv_is_closing(reinterpret_cast<uv_handle_t*>(&m_tcp_socket))) {
             uv_close(reinterpret_cast<uv_handle_t*>(&m_tcp_socket), nullptr);
-        }
-        if (!uv_is_closing(reinterpret_cast<uv_handle_t*>(&m_udp_socket))) {
-            uv_close(reinterpret_cast<uv_handle_t*>(&m_udp_socket), nullptr);
         }
         if (!uv_is_closing(reinterpret_cast<uv_handle_t*>(&m_udp_socket))) {
             uv_close(reinterpret_cast<uv_handle_t*>(&m_udp_socket), nullptr);
@@ -761,49 +1363,23 @@ namespace JXNet
 
 
 
-    NetPackage::NetPackage(char* poolPtr, unsigned int buflen, unsigned int readlen) : pPoolPtr(poolPtr)
-        , bufLen(buflen)
+    NetPackage::NetPackage()
     {
-        constexpr size_t header_size = sizeof(MessageId) + sizeof(unsigned int) + sizeof(unsigned int);
-        //合法数据包
-        if (readlen >= header_size)
-        {
-            msgId = *(MessageId*)poolPtr;
-            poolPtr += sizeof(MessageId);
-            pkgId = *(unsigned int*)poolPtr;
-            poolPtr += sizeof(unsigned int);
-            sendTick = *(unsigned int*)poolPtr;
-            poolPtr += sizeof(unsigned int);
-            pDataStart = poolPtr;
-            dataLen = readlen - header_size;
-
-        }
-        else //不合法数据包
-        {
-            if (readlen >= sizeof(MessageId))
-            {
-                msgId = *(MessageId*)poolPtr;
-                poolPtr += sizeof(MessageId);
-                pDataStart = poolPtr;
-                dataLen = readlen - sizeof(MessageId);
-            }
-            else
-            {
-                msgId = MessageId::MSG_NONE;
-                pDataStart = poolPtr;
-                dataLen = readlen;
-            }
-        }
-
+        msgId = MessageId::MSG_NONE;
     }
 
-    NetPackage::NetPackage(MessageId id, char* poolPtr, unsigned int buflen, unsigned int readlen)
+    NetPackage::NetPackage(char* poolPtr, unsigned int buflen, const char* dataStart, unsigned int readlen)
+        : pPoolPtr(poolPtr)
+        , bufLen(buflen)
     {
-        msgId = id;
-        pPoolPtr = poolPtr;
-        bufLen = buflen;
-        pDataStart = poolPtr;
-        dataLen = readlen;
+        pDataStart = dataStart;
+        dataLen = (unsigned short)readlen;
+
+        //数据体最前面2字节是消息号
+        if (dataStart != nullptr && readlen >= sizeof(MessageId))
+            msgId = *(const MessageId*)dataStart;
+        else
+            msgId = MessageId::MSG_NONE;
     }
 
     NetPackage::~NetPackage()

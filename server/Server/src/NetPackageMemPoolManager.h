@@ -201,7 +201,9 @@ namespace JXNet
 		void freePtr(char* ptr)
 		{
 			assert(mPoolThread == std::this_thread::get_id() && "error: freePtr must call at pool thread!");
-			
+			if (!ptr)
+				return;
+
 			char* realPtr = ptr - PTR_HEAD_SIZE;
 
 			unsigned long long ptrHead;
@@ -249,6 +251,31 @@ namespace JXNet
 			mPoolsMutex.lock();
 			outPools.reserve(mSubMitOtherThreadMemPools.size());
 			outPools.swap(mSubMitOtherThreadMemPools);
+			mPoolsMutex.unlock();
+		}
+
+		//回收所有已经没有被占用的空闲内存池
+		//分配指针只前进不回退，不回收的话内存会随收包数量无限增长
+		void recycleIdlePools()
+		{
+			assert(mPoolThread == std::this_thread::get_id() && "error: recycleIdlePools must call at pool thread!");
+
+			mPoolsMutex.lock();
+			for (size_t i = 0; i + 1 < mMemObjectPools.size(); )
+			{
+				if (mMemObjectPools[i]->getAlloctedNum() == 0)
+				{
+					MemDataObjPool* pool = mMemObjectPools[i];
+					mMemObjectPools[i] = mMemObjectPools.back();
+					mMemObjectPools.pop_back();
+					pool->reUsePool();
+					mRUsePools.push_back(pool);
+				}
+				else
+				{
+					i++;
+				}
+			}
 			mPoolsMutex.unlock();
 		}
 
